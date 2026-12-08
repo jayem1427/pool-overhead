@@ -1,0 +1,6 @@
+bin/
+SDK/
+*.obj
+*.exp
+*.lib
+dist/
