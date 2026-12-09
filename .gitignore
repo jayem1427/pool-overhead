@@ -4,3 +4,4 @@ SDK/
 *.exp
 *.lib
 dist/
+vise-sdk/

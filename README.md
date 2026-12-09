@@ -5,13 +5,13 @@ jumps straight above the table, squared to the rails with the long sides across 
 see every ball, pocket and the aim line at once. It stays on through your shots until you press R3 again or walk away from the table.
 The physics and the shot itself are untouched: it only moves the camera.
 
-It's a [ViceHook](https://github.com/0x000NULL/vicehook) plugin (`.asi`), tested with ViceHook 0.3.2
+It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 under LarpCity v1.2.4 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense over Bluetooth.
 
 ## How it works
 
 - **Button.** R3 is read straight from the DualSense's HID reports (USB or Bluetooth), shared with the
-  game, because neither the minigame nor ViceHook sees that button. An Xbox pad's right-stick click
+  game, because the minigame doesn't hand that button to mods. An Xbox pad's right-stick click
   (XInput) works too; `button = l3` in the ini switches to the left stick, and you can add a keyboard key.
 - **Toggle.** One press turns it on, the next turns it off. While on, it steps aside for the minigame's
   own shot camera and comes back when that ends, and it turns off by itself if you walk away.
@@ -24,14 +24,15 @@ under LarpCity v1.2.4 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense ov
 - **Fallback.** If no table is found, the view centres a little past the cue ball, turned with your aim.
 - **Only at a table.** It only switches when you're standing still and the game camera is looking
   down at a surface near you, and never while the minigame's own shot camera is on.
-- **Loaded once.** LarpCity v1.2.4 loads `.asi` files in `mods\` and ViceHook loads them again
-  (fixed upstream after 1.2.4); a mutex makes the second copy stay idle.
 
 ## Install
 
-1. Install ViceHook (its `ViceHook.dll`) in your layer's `mods` folder, as its README says.
-2. Put `PoolOverhead.asi` and `PoolOverhead.ini` (from `bin` in the zip) in the same folder.
-3. Start the game. A "PoolOverhead ready" notification shows once it's loaded.
+1. Install [VISE](https://github.com/letilav0/VISE/releases) beside your runner's exe (for larp, `bin\`),
+   or let [Ignition](https://github.com/zro-zro-zro-zro/Ignition)'s Mods tab do it.
+2. Put `PoolOverhead.asi` and `PoolOverhead.ini` (from `bin` in the zip) in VISE's `plugins\` folder.
+3. Start the game. `vise.log` shows "PoolOverhead: R3 toggles the overhead view" once it's loaded.
+
+Version 1.x ran on ViceHook instead; its last ViceHook version is the commit before 2.0.
 
 ## Settings (`PoolOverhead.ini`)
 
@@ -48,9 +49,11 @@ under LarpCity v1.2.4 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense ov
 
 ## Build
 
-Needs the Visual Studio 2022 Build Tools (C++ workload) and the `SDK` folder from the ViceHook release
-zip. Put that folder next to `build.cmd` (or set `VICEHOOK_SDK` to it) and run `build.cmd`; the plugin
-lands in `bin\`.
+Needs the Visual Studio 2022 Build Tools (C++ workload) and VISE's Developer SDK
+(`VISE-Developer-SDK-*-windows-x64.zip`; the SDK is header-only). Put the folder with `includeise.h` next
+to `build.cmd` as `vise-sdk` (or set `VISE_SDK` to it) and run `build.cmd`; the plugin lands in `bin\`.
+VISE's offline host checks it loads without the game:
+`vise-sdkinise-sdk-host.exe <full path>in\PoolOverhead.asi`.
 
 ## Notes
 

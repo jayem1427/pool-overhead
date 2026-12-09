@@ -1,19 +1,23 @@
 // PoolOverhead: press R3 at a pool table for a top-down view of the shot.
 //
-// A ViceHook plugin (.asi). Pressing R3 (DualSense, read straight from the pad's
-// HID reports; or an Xbox pad's right-stick click through XInput) while the
-// game's own camera is looking down at a table puts a scripted camera straight
-// above the table, squared to its rails. It stays on, through shots, until R3
-// is pressed again or the player walks away from the table.
+// A VISE plugin (.asi in VISE's plugins\ folder, github.com/letilav0/VISE). Pressing R3
+// (DualSense, read straight from the pad's HID reports; or an Xbox pad's right-stick click
+// through XInput) while the game's own camera is looking down at a table puts a scripted camera
+// straight above the table, squared to its rails. It stays on, through shots, until R3 is
+// pressed again or the player walks away from the table.
 //
 // Settings in PoolOverhead.ini beside the .asi (all optional):
-//   [camera]  height = 2.25   metres above the table surface
-//             fov = 72        degrees
-//             near_clip = 1.4 nothing nearer the camera than this is drawn (clears the lamp)
-//             ahead = 0.5     metres past the cue ball, along the aim, to centre on
-//             table_drop = 0.24  how far the table surface is below the player's position
-//             key = 0         a keyboard virtual-key code that also works, 0 = none
-//             button = r3     r3 or l3
+//   [camera]  height = 2.25     metres above the table surface
+//             table_fov = 48    field of view over a table that was found
+//             fov = 72          field of view when no table was found (centred on the aim)
+//             table_drop = 0.24 how far below the player's origin the table surface is
+//             near_clip = 1.4   start drawing this far from the camera (past the lamp)
+//             ahead = 0.5       no table found: centre this far past the aim point
+//             key = 0           a keyboard virtual-key code that also works, 0 = none
+//             button = r3       r3 or l3
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -25,7 +29,9 @@
 #include <string>
 #include <vector>
 
-#include "natives.h"  // from the ViceHook SDK (SDK/inc)
+#include <vise.hpp>
+#include <vise_game.hpp>
+#include <vise_natives.hpp>
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
@@ -33,8 +39,18 @@
 
 namespace {
 
+namespace N = vise::natives;
+using vise::NativeHandle;
+using vise::Vec3;
+
 HMODULE g_module;
-HANDLE g_onceMutex;
+vise::Host g_host(nullptr);
+vise::game::NativeInvoker g_inv;
+vise_handle_t g_tick{};
+
+void logLine(const char* s) {
+    if (g_host) g_host.log(VISE_LOG_INFO, s);
+}
 
 // ---- settings --------------------------------------------------------------
 float g_height = 2.25f, g_fov = 72.0f, g_tableFov = 48.0f, g_tableDrop = 0.24f, g_nearClip = 1.4f, g_ahead = 0.5f;
@@ -42,13 +58,15 @@ int g_key = 0;
 BYTE g_dsMask = 0x80;          // DualSense buttons byte: L3 0x40, R3 0x80
 WORD g_xiMask = XINPUT_GAMEPAD_RIGHT_THUMB;
 
+// PoolOverhead.ini beside the plugin. Ignition renames plugins to NNN-<name>.asi for the load
+// order, so the ini keeps its own name rather than following the plugin's.
 std::wstring iniPath() {
     wchar_t p[MAX_PATH];
     GetModuleFileNameW(g_module, p, MAX_PATH);
     std::wstring s = p;
-    size_t dot = s.find_last_of(L'.');
-    if (dot != std::wstring::npos) s.resize(dot);
-    return s + L".ini";
+    size_t slash = s.find_last_of(L"\\/");
+    s.resize(slash == std::wstring::npos ? 0 : slash + 1);
+    return s + L"PoolOverhead.ini";
 }
 
 float iniFloat(const std::wstring& ini, const wchar_t* key, float def) {
@@ -193,30 +211,17 @@ bool held() {
 }
 
 // ---- the camera ------------------------------------------------------------
-uint32_t joaat(const char* s) {
-    uint32_t h = 0;
-    for (; *s; s++) {
-        h += static_cast<uint8_t>(tolower(static_cast<unsigned char>(*s)));
-        h += h << 10;
-        h ^= h >> 6;
-    }
-    h += h << 3;
-    h ^= h >> 11;
-    h += h << 15;
-    return h;
-}
-
-Vector3 vec(float x, float y, float z) {
-    Vector3 v;
-    v.x = x; v.y = y; v.z = z;
-    return v;
-}
-
-int g_cam = -1;
+int32_t g_cam = 0;         // 0: none of ours
 float g_useFov;
 bool g_on;                 // toggled on by the button
-Vector3 g_pose;
+Vec3 g_pose;
 float g_poseYaw, g_poseFov;
+
+template <typename R, typename... A>
+R call(uint64_t hash, const A&... a) { return g_inv.call<R>(hash, a...); }
+
+bool camExists(int32_t cam) { return cam != 0 && call<bool>(N::CAMERA::DOES_CAM_EXIST, cam); }
+bool gameplayCamRendering() { return call<bool>(N::CAMERA::IS_GAMEPLAY_CAM_RENDERING); }
 
 float angleGap(float a, float b) {
     float d = fmodf(a - b, 6.2831853f);
@@ -224,36 +229,26 @@ float angleGap(float a, float b) {
     return d > 3.1415927f ? 6.2831853f - d : d;
 }
 
-// A straight-down ray at (x, y) through the table surface. TRUE with the table's
+// A straight-down ray at (x, y) through the table surface. True with the table's
 // centre, surface height and heading when it hits an object whose origin is well
 // below the surface (a table, not a ball resting on it).
-bool probeTable(const Entity& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
-    int test = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(vec(x, y, surface + 0.6f),
-                                                                          vec(x, y, surface - 0.6f), -1, me, 7);
-    alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, ent[2] = {};
-    int state = static_cast<int>(SHAPETEST::GET_SHAPE_TEST_RESULT(
-        test, reinterpret_cast<Any>(hit), reinterpret_cast<Any>(end), reinterpret_cast<Any>(normal),
-        reinterpret_cast<Any>(ent), FALSE));
-    if (state != 2 || (hit[0] & 0xFF) == 0) return false;
-    Vector3 e, n;
-    std::memcpy(&e, end, sizeof(e));
-    std::memcpy(&n, normal, sizeof(n));
-    Entity obj;
-    obj.a = ent[0];
-    obj.b = ent[1];
-    if (!obj.valid() || n.z < 0.9f || !ENTITY::IS_ENTITY_AN_OBJECT(obj)) return false;
-    Vector3 o = ENTITY::GET_ENTITY_COORDS(obj, FALSE);
-    if (o.z > e.z - 0.3f) return false;  // a ball or something else lying on the table
+bool probeTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
+    auto hit = vise::game::World(g_inv).raycast(Vec3{x, y, surface + 0.6f}, Vec3{x, y, surface - 0.6f}, -1, me, 7);
+    if (!hit || !hit->hit) return false;
+    NativeHandle obj = hit->entity;
+    if (!obj.valid() || hit->normal.z < 0.9f || !call<bool>(N::ENTITY::IS_ENTITY_AN_OBJECT, obj)) return false;
+    Vec3 o = call<Vec3>(N::ENTITY::GET_ENTITY_COORDS, obj, false);
+    if (o.z > hit->coords.z - 0.3f) return false;  // a ball or something else lying on the table
     float ox = o.x - x, oy = o.y - y;
     if (ox * ox + oy * oy > 2.5f * 2.5f) return false;
     tx = o.x;
     ty = o.y;
-    tz = e.z;
-    th = ENTITY::GET_ENTITY_HEADING(obj);
+    tz = hit->coords.z;
+    th = call<float>(N::ENTITY::GET_ENTITY_HEADING, obj);
     return true;
 }
 
-bool findTable(const Entity& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
+bool findTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
     // Right where the game camera looks first; then a little to each side, in case a ball is there.
     static const float off[][2] = {{0, 0}, {0.2f, 0}, {-0.2f, 0}, {0, 0.2f}, {0, -0.2f}, {0.4f, 0.4f}, {-0.4f, -0.4f}};
     for (auto& d : off)
@@ -263,14 +258,14 @@ bool findTable(const Entity& me, float x, float y, float surface, float& tx, flo
 
 // Where the overhead camera goes, from the game camera: the point its view ray
 // meets the table surface. False when it isn't looking down at a table near the player.
-bool overheadPose(Vector3& pos, float& yaw) {
-    if (!CAM::IS_GAMEPLAY_CAM_RENDERING()) return false;  // the pool game's own shot camera is on
-    Entity me = PLAYER::PLAYER_PED_ID();
+bool overheadPose(Vec3& pos, float& yaw) {
+    if (!gameplayCamRendering()) return false;  // the pool game's own shot camera is on
+    NativeHandle me = call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
     if (!me.valid()) return false;
-    if (ENTITY::GET_ENTITY_SPEED(me) > 0.5f) return false;  // walking or running: not at a table
-    Vector3 p = ENTITY::GET_ENTITY_COORDS(me, FALSE);
-    Vector3 c = CAM::GET_FINAL_RENDERED_CAM_COORD();
-    Vector3 r = CAM::GET_FINAL_RENDERED_CAM_ROT(2);  // radians: x pitch, z yaw
+    if (call<float>(N::ENTITY::GET_ENTITY_SPEED, me) > 0.5f) return false;  // walking or running: not at a table
+    Vec3 p = call<Vec3>(N::ENTITY::GET_ENTITY_COORDS, me, false);
+    Vec3 c = call<Vec3>(N::CAMERA::GET_FINAL_RENDERED_CAM_COORD);
+    Vec3 r = call<Vec3>(N::CAMERA::GET_FINAL_RENDERED_CAM_ROT, int32_t{2});  // radians: x pitch, z yaw
     float pitch = r.x;
     yaw = r.z;
     if (pitch > -0.15f) return false;  // not looking down
@@ -288,115 +283,115 @@ bool overheadPose(Vector3& pos, float& yaw) {
         // the player looks: the player stays at the bottom of the picture.
         float a = th + 1.5707963f, b = th - 1.5707963f;
         yaw = angleGap(a, yaw) <= angleGap(b, yaw) ? a : b;
-        pos = vec(tx, ty, tz + g_height);
+        pos = Vec3{tx, ty, tz + g_height};
         g_useFov = g_tableFov;
         return true;
     }
     // No table found: centre a little past the cue ball, along the aim, turned with the aim.
     float hl = sqrtf(dx * dx + dy * dy);
     if (hl > 0.01f) { hx += dx / hl * g_ahead; hy += dy / hl * g_ahead; }
-    pos = vec(hx, hy, surface + g_height);
+    pos = Vec3{hx, hy, surface + g_height};
     g_useFov = g_fov;
     return true;
 }
 
-void startOverhead(const Vector3& pos, float yaw) {
-    g_cam = CAM::CREATE_CAMERA(joaat("DEFAULT_SCRIPTED_CAMERA"), FALSE);
-    if (g_cam <= 0 || !CAM::DOES_CAM_EXIST(g_cam)) { g_cam = -1; return; }
-    CAM::SET_CAM_COORD(g_cam, pos, TRUE);
-    CAM::SET_CAM_ROT(g_cam, vec(-1.5707f, 0.0f, yaw), 2, TRUE);
-    CAM::SET_CAM_FOV(g_cam, g_useFov);
+void startOverhead(const Vec3& pos, float yaw) {
+    vise::game::Camera cams(g_inv);
+    g_cam = cams.create_camera(vise::game::joaat32("DEFAULT_SCRIPTED_CAMERA"), false);
+    if (!camExists(g_cam)) { g_cam = 0; return; }
+    cams.set_coord(g_cam, pos, true);
+    cams.set_rot(g_cam, Vec3{-1.5707f, 0.0f, yaw}, 2, true);
+    cams.set_fov(g_cam, g_useFov);
     // Above the table hangs a lamp: start drawing past it.
-    CAM::SET_CAM_NEAR_CLIP(g_cam, g_nearClip);
-    CAM::SET_CAM_ACTIVE(g_cam, TRUE);
-    CAM::RENDER_SCRIPT_CAMS(TRUE, FALSE, 0, TRUE, FALSE, 0);
+    g_inv.invoke_void(N::CAMERA::SET_CAM_NEAR_CLIP, g_cam, g_nearClip);
+    cams.set_active(g_cam, true);
+    cams.render_script_cams(true, false, 0, true, false, 0);
 }
 
 void stopOverhead() {
-    if (g_cam < 0) return;
-    if (CAM::DOES_CAM_EXIST(g_cam)) {
+    if (g_cam == 0) return;
+    vise::game::Camera cams(g_inv);
+    if (camExists(g_cam)) {
         // Only hand the view back if ours is still the one shown: if the pool game switched to its
         // own shot camera meanwhile, leave that alone.
-        if (CAM::IS_CAM_ACTIVE(g_cam)) {
-            CAM::SET_CAM_ACTIVE(g_cam, FALSE);
-            if (!CAM::IS_GAMEPLAY_CAM_RENDERING()) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0);
+        if (call<bool>(N::CAMERA::IS_CAM_ACTIVE, g_cam)) {
+            cams.set_active(g_cam, false);
+            if (!gameplayCamRendering()) cams.render_script_cams(false, false, 0, true, false, 0);
         }
-        CAM::DESTROY_CAM(g_cam, FALSE);
+        cams.destroy_cam(g_cam, false);
     }
-    g_cam = -1;
+    g_cam = 0;
 }
 
-void scriptMain() {
-    loadSettings();
-    char msg[160];
-    sprintf_s(msg, "PoolOverhead: R3 toggles the overhead view at a pool table (height %.2f m, fov %.0f)", g_height,
-              g_tableFov);
-    logLine(msg);
-    showNotification("PoolOverhead ready: press R3 at a pool table");
-    bool was = false;
-    for (;;) {
-        bool h = held();
-        bool pressed = h && !was;
-        was = h;
-        if (pressed) {
-            if (g_on) {
-                g_on = false;
-                stopOverhead();
-            } else {
-                Vector3 pos;
-                float yaw;
-                if (overheadPose(pos, yaw)) {
-                    g_on = true;
-                    g_pose = pos;
-                    g_poseYaw = yaw;
-                    g_poseFov = g_useFov;
-                    startOverhead(pos, yaw);
-                }
-            }
-        } else if (g_on) {
-            Entity me = PLAYER::PLAYER_PED_ID();
-            Vector3 p = ENTITY::GET_ENTITY_COORDS(me, FALSE);
-            float dx = p.x - g_pose.x, dy = p.y - g_pose.y;
-            if (dx * dx + dy * dy > 4.0f * 4.0f) {
-                // Walked away from the table: off.
-                g_on = false;
-                stopOverhead();
-            } else if (g_cam >= 0 && (!CAM::DOES_CAM_EXIST(g_cam) || !CAM::IS_CAM_RENDERING(g_cam))) {
-                // The pool game's shot camera (or a cutscene) took over: drop ours without touching
-                // what is shown, and come back once the game's own camera is back.
-                if (CAM::DOES_CAM_EXIST(g_cam)) CAM::DESTROY_CAM(g_cam, FALSE);
-                g_cam = -1;
-            } else if (g_cam < 0 && CAM::IS_GAMEPLAY_CAM_RENDERING()) {
-                g_useFov = g_poseFov;
-                startOverhead(g_pose, g_poseYaw);
+// ---- each script tick ------------------------------------------------------
+bool g_was;
+
+void VISE_CALL onTick(void*, double) {
+    if (!g_inv.ready()) return;
+    bool h = held();
+    bool pressed = h && !g_was;
+    g_was = h;
+    if (pressed) {
+        if (g_on) {
+            g_on = false;
+            stopOverhead();
+        } else {
+            Vec3 pos;
+            float yaw;
+            if (overheadPose(pos, yaw)) {
+                g_on = true;
+                g_pose = pos;
+                g_poseYaw = yaw;
+                g_poseFov = g_useFov;
+                startOverhead(pos, yaw);
             }
         }
-        WAIT(0);
+    } else if (g_on) {
+        NativeHandle me = call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
+        Vec3 p = call<Vec3>(N::ENTITY::GET_ENTITY_COORDS, me, false);
+        float dx = p.x - g_pose.x, dy = p.y - g_pose.y;
+        if (dx * dx + dy * dy > 4.0f * 4.0f) {
+            // Walked away from the table: off.
+            g_on = false;
+            stopOverhead();
+        } else if (g_cam != 0 && (!camExists(g_cam) || !call<bool>(N::CAMERA::IS_CAM_RENDERING, g_cam))) {
+            // The pool game's shot camera (or a cutscene) took over: drop ours without touching
+            // what is shown, and come back once the game's own camera is back.
+            if (camExists(g_cam)) vise::game::Camera(g_inv).destroy_cam(g_cam, false);
+            g_cam = 0;
+        } else if (g_cam == 0 && gameplayCamRendering()) {
+            g_useFov = g_poseFov;
+            startOverhead(g_pose, g_poseYaw);
+        }
     }
 }
 
 }  // namespace
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        g_module = module;
-        // LarpCity v1.2.4 loads .asi files in mods\ itself and ViceHook loads them again:
-        // only the first copy in the process does anything.
-        wchar_t name[64];
-        swprintf_s(name, L"Local\\PoolOverhead-%lu", GetCurrentProcessId());
-        g_onceMutex = CreateMutexW(nullptr, FALSE, name);
-        if (!g_onceMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (g_onceMutex) CloseHandle(g_onceMutex);
-            g_onceMutex = nullptr;
-            return TRUE;
-        }
-        DisableThreadLibraryCalls(module);
-        scriptRegister(module, scriptMain);
-    } else if (reason == DLL_PROCESS_DETACH && g_onceMutex) {
-        scriptUnregister(module);
-        hidClose();
-        CloseHandle(g_onceMutex);
-        g_onceMutex = nullptr;
-    }
-    return TRUE;
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
+    const vise::Host api(host);
+    if (const auto st = api.check(); st != VISE_OK) return st;
+    if (g_host) return VISE_ERR_ALREADY_REGISTERED;
+    if (!host->unregister_tick || !api.has_capability("script_tick")) return VISE_ERR_NOT_SUPPORTED;
+    if (const auto st = vise::fill_info(info, "PoolOverhead", "2.0.0", "jayem1427"); st != VISE_OK) return st;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&onTick), &g_module);
+    loadSettings();
+    if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
+    g_host = api;
+    g_inv.bind(api);
+    char msg[160];
+    sprintf_s(msg, "PoolOverhead: %s toggles the overhead view at a pool table (height %.2f m, fov %.0f)",
+              g_dsMask == 0x40 ? "L3" : "R3", g_height, g_tableFov);
+    logLine(msg);
+    return VISE_OK;
+}
+
+VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
+    if (g_host.get() != host) return;
+    (void)g_host.unregister_tick(g_tick);
+    hidClose();
+    logLine("PoolOverhead: unloaded");
+    g_host = vise::Host(nullptr);
+    g_inv = vise::game::NativeInvoker();
 }
