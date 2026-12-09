@@ -1,10 +1,10 @@
-// PoolOverhead: hold L3 at a pool table for a top-down view of the shot.
+// PoolOverhead: press R3 at a pool table for a top-down view of the shot.
 //
-// A ViceHook plugin (.asi). While L3 (DualSense, read straight from the pad's
-// HID reports; or an Xbox pad's left-stick click through XInput) is held and
-// the game's own camera is looking down at a table, a scripted camera is put
-// straight above the point the game camera looks at, turned so the aim line
-// points up the screen. Letting go gives the view back.
+// A ViceHook plugin (.asi). Pressing R3 (DualSense, read straight from the pad's
+// HID reports; or an Xbox pad's right-stick click through XInput) while the
+// game's own camera is looking down at a table puts a scripted camera straight
+// above the table, squared to its rails. It stays on, through shots, until R3
+// is pressed again or the player walks away from the table.
 //
 // Settings in PoolOverhead.ini beside the .asi (all optional):
 //   [camera]  height = 2.25   metres above the table surface
@@ -13,6 +13,7 @@
 //             ahead = 0.5     metres past the cue ball, along the aim, to centre on
 //             table_drop = 0.24  how far the table surface is below the player's position
 //             key = 0         a keyboard virtual-key code that also works, 0 = none
+//             button = r3     r3 or l3
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -38,6 +39,8 @@ HANDLE g_onceMutex;
 // ---- settings --------------------------------------------------------------
 float g_height = 2.25f, g_fov = 72.0f, g_tableFov = 48.0f, g_tableDrop = 0.24f, g_nearClip = 1.4f, g_ahead = 0.5f;
 int g_key = 0;
+BYTE g_dsMask = 0x80;          // DualSense buttons byte: L3 0x40, R3 0x80
+WORD g_xiMask = XINPUT_GAMEPAD_RIGHT_THUMB;
 
 std::wstring iniPath() {
     wchar_t p[MAX_PATH];
@@ -65,13 +68,16 @@ void loadSettings() {
     g_nearClip = iniFloat(ini, L"near_clip", g_nearClip);
     g_ahead = iniFloat(ini, L"ahead", g_ahead);
     g_key = GetPrivateProfileIntW(L"camera", L"key", 0, ini.c_str());
+    wchar_t btn[16];
+    GetPrivateProfileStringW(L"camera", L"button", L"r3", btn, 16, ini.c_str());
+    if (_wcsicmp(btn, L"l3") == 0) { g_dsMask = 0x40; g_xiMask = XINPUT_GAMEPAD_LEFT_THUMB; }
 }
 
-// ---- DualSense L3 from HID input reports ------------------------------------
+// ---- DualSense stick click from HID input reports ------------------------------------
 // Read on the script tick with overlapped reads (no thread of our own, so
 // unloading the plugin never leaves code running): each tick drains the
 // reports that came in since the last one and keeps the newest.
-bool g_dsL3;
+bool g_dsBtn;
 HANDLE g_hid = INVALID_HANDLE_VALUE;
 OVERLAPPED g_ov;
 BYTE g_report[128];
@@ -108,7 +114,7 @@ HANDLE openDualSense() {
     return found;
 }
 
-// The byte holding L1 R1 L2 R2 Create Options L3 R3; L3 is 0x40.
+// The byte holding L1 R1 L2 R2 Create Options L3 R3; L3 is 0x40, R3 0x80.
 int buttonsByte(const BYTE* r, DWORD n) {
     if (n >= 64 && r[0] == 0x01) return 9;   // USB
     if (n >= 11 && r[0] == 0x31) return 10;  // Bluetooth, full report
@@ -127,7 +133,7 @@ void hidClose() {
     CloseHandle(g_hid);
     g_hid = INVALID_HANDLE_VALUE;
     if (g_ov.hEvent) { CloseHandle(g_ov.hEvent); g_ov.hEvent = nullptr; }
-    g_dsL3 = false;
+    g_dsBtn = false;
 }
 
 void hidPoll() {
@@ -160,27 +166,27 @@ void hidPoll() {
             if (!GetOverlappedResult(g_hid, &g_ov, &got, FALSE)) { hidClose(); return; }
         }
         int b = buttonsByte(g_report, got);
-        if (b >= 0) g_dsL3 = (g_report[b] & 0x40) != 0;
+        if (b >= 0) g_dsBtn = (g_report[b] & g_dsMask) != 0;
     }
 }
 
-bool xinputL3() {
+bool xinputBtn() {
     for (DWORD i = 0; i < XUSER_MAX_COUNT; i++) {
         XINPUT_STATE s{};
-        if (XInputGetState(i, &s) == ERROR_SUCCESS && (s.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB)) return true;
+        if (XInputGetState(i, &s) == ERROR_SUCCESS && (s.Gamepad.wButtons & g_xiMask)) return true;
     }
     return false;
 }
 
 bool held() {
     hidPoll();
-    if (g_dsL3) return true;
+    if (g_dsBtn) return true;
     if (g_key && (GetAsyncKeyState(g_key) & 0x8000)) return true;
     static ULONGLONG nextPad;  // XInput polling of empty slots is slow: twice a second is plenty when idle
     static bool padWas;
     ULONGLONG now = GetTickCount64();
     if (padWas || now >= nextPad) {
-        padWas = xinputL3();
+        padWas = xinputBtn();
         nextPad = now + 500;
     }
     return padWas;
@@ -208,6 +214,9 @@ Vector3 vec(float x, float y, float z) {
 
 int g_cam = -1;
 float g_useFov;
+bool g_on;                 // toggled on by the button
+Vector3 g_pose;
+float g_poseYaw, g_poseFov;
 
 float angleGap(float a, float b) {
     float d = fmodf(a - b, 6.2831853f);
@@ -258,7 +267,7 @@ bool overheadPose(Vector3& pos, float& yaw) {
     if (!CAM::IS_GAMEPLAY_CAM_RENDERING()) return false;  // the pool game's own shot camera is on
     Entity me = PLAYER::PLAYER_PED_ID();
     if (!me.valid()) return false;
-    if (ENTITY::GET_ENTITY_SPEED(me) > 0.5f) return false;  // walking or running: L3 is the game's then
+    if (ENTITY::GET_ENTITY_SPEED(me) > 0.5f) return false;  // walking or running: not at a table
     Vector3 p = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     Vector3 c = CAM::GET_FINAL_RENDERED_CAM_COORD();
     Vector3 r = CAM::GET_FINAL_RENDERED_CAM_ROT(2);  // radians: x pitch, z yaw
@@ -320,17 +329,47 @@ void stopOverhead() {
 void scriptMain() {
     loadSettings();
     char msg[160];
-    sprintf_s(msg, "PoolOverhead: hold L3 at a pool table (height %.2f m, fov %.0f)", g_height, g_fov);
+    sprintf_s(msg, "PoolOverhead: R3 toggles the overhead view at a pool table (height %.2f m, fov %.0f)", g_height,
+              g_tableFov);
     logLine(msg);
-    showNotification("PoolOverhead ready: hold L3 at a pool table");
+    showNotification("PoolOverhead ready: press R3 at a pool table");
+    bool was = false;
     for (;;) {
         bool h = held();
-        if (h && g_cam < 0) {
-            Vector3 pos;
-            float yaw;
-            if (overheadPose(pos, yaw)) startOverhead(pos, yaw);
-        } else if (!h && g_cam >= 0) {
-            stopOverhead();
+        bool pressed = h && !was;
+        was = h;
+        if (pressed) {
+            if (g_on) {
+                g_on = false;
+                stopOverhead();
+            } else {
+                Vector3 pos;
+                float yaw;
+                if (overheadPose(pos, yaw)) {
+                    g_on = true;
+                    g_pose = pos;
+                    g_poseYaw = yaw;
+                    g_poseFov = g_useFov;
+                    startOverhead(pos, yaw);
+                }
+            }
+        } else if (g_on) {
+            Entity me = PLAYER::PLAYER_PED_ID();
+            Vector3 p = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+            float dx = p.x - g_pose.x, dy = p.y - g_pose.y;
+            if (dx * dx + dy * dy > 4.0f * 4.0f) {
+                // Walked away from the table: off.
+                g_on = false;
+                stopOverhead();
+            } else if (g_cam >= 0 && (!CAM::DOES_CAM_EXIST(g_cam) || !CAM::IS_CAM_RENDERING(g_cam))) {
+                // The pool game's shot camera (or a cutscene) took over: drop ours without touching
+                // what is shown, and come back once the game's own camera is back.
+                if (CAM::DOES_CAM_EXIST(g_cam)) CAM::DESTROY_CAM(g_cam, FALSE);
+                g_cam = -1;
+            } else if (g_cam < 0 && CAM::IS_GAMEPLAY_CAM_RENDERING()) {
+                g_useFov = g_poseFov;
+                startOverhead(g_pose, g_poseYaw);
+            }
         }
         WAIT(0);
     }

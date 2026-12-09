@@ -1,8 +1,8 @@
 # PoolOverhead
 
-A top-down camera for the pool (billiards) minigame. Hold **L3** while lining up a shot and the view
+A top-down camera for the pool (billiards) minigame. Press **R3** while lining up a shot and the view
 jumps straight above the table, squared to the rails with the long sides across the screen, so you can
-see every ball, pocket and the aim line at once. Let go and you're back to the normal aiming view.
+see every ball, pocket and the aim line at once. It stays on through your shots until you press R3 again or walk away from the table.
 The physics and the shot itself are untouched: it only moves the camera.
 
 It's a [ViceHook](https://github.com/0x000NULL/vicehook) plugin (`.asi`), tested with ViceHook 0.3.2
@@ -10,9 +10,11 @@ under LarpCity v1.2.4 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense ov
 
 ## How it works
 
-- **Button.** L3 is read straight from the DualSense's HID reports (USB or Bluetooth), shared with the
-  game, because neither the minigame nor ViceHook sees that button. An Xbox pad's left-stick click
-  (XInput) works too, and you can add a keyboard key in the ini.
+- **Button.** R3 is read straight from the DualSense's HID reports (USB or Bluetooth), shared with the
+  game, because neither the minigame nor ViceHook sees that button. An Xbox pad's right-stick click
+  (XInput) works too; `button = l3` in the ini switches to the left stick, and you can add a keyboard key.
+- **Toggle.** One press turns it on, the next turns it off. While on, it steps aside for the minigame's
+  own shot camera and comes back when that ends, and it turns off by itself if you walk away.
 - **Finding the table.** On the press, the plugin works out where the game camera's view meets the
   table surface and casts a ray straight down there. The object it hits gives the table's centre,
   surface height and heading; balls are skipped. The camera goes above the centre, turned so the
@@ -41,6 +43,7 @@ under LarpCity v1.2.4 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense ov
 | `near_clip` | `1.4` | Nothing nearer the camera than this is drawn (hides the lamp) |
 | `ahead` | `0.5` | Fallback view: metres past the cue ball to centre on |
 | `table_drop` | `0.24` | How far the table surface is below the player's position |
+| `button` | `r3` | Which stick click toggles the view: `r3` or `l3` |
 | `key` | `0` | Extra keyboard key as a virtual-key code (`0x43` = C), `0` = none |
 
 ## Build
