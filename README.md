@@ -8,7 +8,7 @@ see every ball, pocket and the aim line at once. It stays on through your shots 
 The physics and the shot itself are untouched: it only moves the camera.
 
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
-under LarpCity v1.2.4 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense over Bluetooth.
+under LarpCity v1.3.0 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense over Bluetooth.
 
 ## How it works
 
