@@ -5,3 +5,4 @@ SDK/
 *.lib
 dist/
 vise-sdk/
+ignition-entry.json

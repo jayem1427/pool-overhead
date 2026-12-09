@@ -1,5 +1,7 @@
 # PoolOverhead
 
+![The overhead view over the pool table](docs/cover.png)
+
 A top-down camera for the pool (billiards) minigame. Press **R3** while lining up a shot and the view
 jumps straight above the table, squared to the rails with the long sides across the screen, so you can
 see every ball, pocket and the aim line at once. It stays on through your shots until you press R3 again or walk away from the table.
