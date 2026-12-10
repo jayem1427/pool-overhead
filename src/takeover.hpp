@@ -181,7 +181,12 @@ const char* readView(Rd&& rd, uint64_t self, View& v, char* why, size_t whyLen) 
             snprintf(why, whyLen, "player %d group 0x%08X", i, static_cast<unsigned>(v.group[i]));
             return "a player's group is not one of the four known";
         }
-        if (v.index[i] > 31) return "a player index is out of range";
+        // 0..31 for a player; 0xFF for the computer opponent (no player index: the saved player blocks of
+        // the 1.5 games hold FF 00 00 00 here for the computer, 00 00 00 00 for you)
+        if (v.index[i] > 31 && v.index[i] != 0xFF) {
+            snprintf(why, whyLen, "player %d index %u", i, static_cast<unsigned>(v.index[i]));
+            return "a player index is out of range";
+        }
     }
     if (v.index[0] == v.index[1]) return "the two players have the same index";
     if (!rd(v.game + kGameFlags, &v.flags, 4) || !rd(v.game + kGameOver, &v.over, 1) || !d(v.game + kGameWinner, v.winner))

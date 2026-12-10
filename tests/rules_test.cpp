@@ -91,7 +91,7 @@ struct FakeGame {
             mem.put<int32_t>(p + take::kPlayerGroup, take::kOpen);
         }
         mem.put<uint8_t>(you + take::kPlayerIndex, 0);
-        mem.put<uint8_t>(opp + take::kPlayerIndex, 1);
+        mem.put<uint8_t>(opp + take::kPlayerIndex, 0xFF);  // the computer, as in the game
         mem.put<uint64_t>(game, 0x258024B2D0ull);
         mem.put<uint64_t>(game + take::kGameOpponent, opp);
         mem.put<uint64_t>(game + take::kGameShooter, you);
@@ -678,7 +678,7 @@ int main() {
         FakeGame g;
         take::View v;
         CHECK(g.view(v) == nullptr);
-        CHECK(v.game == g.game && v.player[0] == g.you && v.player[1] == g.opp && v.shooterSide() == 0 && v.index[1] == 1);
+        CHECK(v.game == g.game && v.player[0] == g.you && v.player[1] == g.opp && v.shooterSide() == 0 && v.index[1] == 0xFF);
         CHECK(g.view(v, g.opp) == nullptr && v.shooterSide() == 0);  // the computer's hit finds the same game
         take::Write w[8];
         int n = take::planBase(v, w, 8);
@@ -751,6 +751,10 @@ int main() {
         take::EndWrite e = take::planEnd(r, false, 0, -1, 1, -1);
         CHECK(e.write && e.over == 1 && e.winner == 1);
         CHECK(!take::planEnd(r, true, 1, 1, 1, -1).write);  // already so
+        {   // the computer (index 0xFF) pots the 9: the winner cell gets 255, as the script's own path writes it
+            take::EndWrite c = take::planEnd(r, false, 0, -1, 0xFF, -1);
+            CHECK(c.write && c.winner == 255);
+        }
         Ruling f;
         f.valid = true;
         f.foul = true;

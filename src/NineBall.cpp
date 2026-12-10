@@ -66,7 +66,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.6.0";
+constexpr char kVersion[] = "1.6.1";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
