@@ -13,6 +13,7 @@
 //             near_clip = 1.4   start drawing this far from the camera (past the lamp)
 //             key = 0           a keyboard virtual-key code that also works, 0 = none
 //             button = r3       r3 or l3
+//             flip = 0          1 turns the view round, end for end
 //             table_models = 0x85D0327384C390FC   pool table models taken without measuring (comma-
 //                               separated 64-bit model keys); any other table counts if it has a pool
 //                               table's size and shape; any = every table-like object
@@ -58,6 +59,7 @@ float g_height = 2.25f, g_tableFov = 48.0f, g_tableDrop = 0.24f, g_nearClip = 1.
 int g_key = 0;
 std::vector<uint64_t> g_tableModels{0x85D0327384C390FCull};  // the bar's pool table
 bool g_anyTable = false;
+bool g_flip = false;  // turn the fixed view round, end for end
 BYTE g_dsMask = 0x80;          // DualSense buttons byte: L3 0x40, R3 0x80
 WORD g_xiMask = XINPUT_GAMEPAD_RIGHT_THUMB;
 
@@ -90,6 +92,7 @@ void loadSettings() {
     wchar_t btn[16];
     GetPrivateProfileStringW(L"camera", L"button", L"r3", btn, 16, ini.c_str());
     if (_wcsicmp(btn, L"l3") == 0) { g_dsMask = 0x40; g_xiMask = XINPUT_GAMEPAD_LEFT_THUMB; }
+    g_flip = GetPrivateProfileIntW(L"camera", L"flip", 0, ini.c_str()) != 0;
     wchar_t models[512];
     GetPrivateProfileStringW(L"camera", L"table_models", L"", models, 512, ini.c_str());
     if (_wcsicmp(models, L"any") == 0) {
@@ -233,19 +236,13 @@ R call(uint64_t hash, const A&... a) { return g_inv.call<R>(hash, a...); }
 bool camExists(int32_t cam) { return cam != 0 && call<bool>(N::CAMERA::DOES_CAM_EXIST, cam); }
 bool gameplayCamRendering() { return call<bool>(N::CAMERA::IS_GAMEPLAY_CAM_RENDERING); }
 
-float angleGap(float a, float b) {
-    float d = fmodf(a - b, 6.2831853f);
-    if (d < 0) d += 6.2831853f;
-    return d > 3.1415927f ? 6.2831853f - d : d;
-}
-
-// How far the table's top reaches from its centre along (dx, dy): straight-down rays every 10 cm
+// How far the table's top reaches from its origin along (dx, dy): straight-down rays every 5 cm
 // until one finds nothing at the height of the surface (the floor is far below). Rails, balls and
 // the cue are on the table and count.
 float reach(const NativeHandle& me, float cx, float cy, float surface, float dx, float dy) {
     vise::game::World world(g_inv);
     float d = 0.0f;
-    for (float t = 0.1f; t <= 2.5f; t += 0.1f) {
+    for (float t = 0.05f; t <= 2.5f; t += 0.05f) {
         float x = cx + dx * t, y = cy + dy * t;
         auto hit = world.raycast(Vec3{x, y, surface + 0.3f}, Vec3{x, y, surface - 0.15f}, -1, me, 7);
         if (!hit || !hit->hit) break;
@@ -254,33 +251,47 @@ float reach(const NativeHandle& me, float cx, float cy, float surface, float dx,
     return d;
 }
 
-// A pool table: a model in table_models, or a top of pool-table size and shape (about 2.5 x 1.4 m
-// with its rails, twice as long as wide). Measured once per model and remembered.
-bool isPoolTable(const NativeHandle& me, const NativeHandle& obj, float cx, float cy, float surface, float heading) {
+// What measuring a table model found: whether it is a pool table, where the middle of its top is
+// from the model's origin (along its forward and right axes), and which axis is the long one.
+struct Shape {
+    uint64_t model;
+    bool pool;
+    float midF, midR;
+    bool longForward;
+};
+
+// A pool table: a top of pool-table size and shape (about 2.5 x 1.4 m with its rails, twice as long
+// as wide), or a model in table_models. Measured once per model and remembered.
+const Shape* tableShape(const NativeHandle& me, const NativeHandle& obj, float ox, float oy, float surface, float heading) {
     uint64_t model = call<uint64_t>(N::ENTITY::GET_ENTITY_MODEL, obj);
+    static std::vector<Shape> known;
+    for (auto& k : known)
+        if (k.model == model) return &k;
     bool listed = false;
     for (uint64_t m : g_tableModels) listed = listed || m == model;
-    static std::vector<std::pair<uint64_t, bool>> known;
-    for (auto& k : known)
-        if (k.first == model) return listed || k.second;
-    float fx = -sinf(heading), fy = cosf(heading);  // the model's forward axis
-    float a = reach(me, cx, cy, surface, fx, fy) + reach(me, cx, cy, surface, -fx, -fy);
-    float b = reach(me, cx, cy, surface, fy, -fx) + reach(me, cx, cy, surface, -fy, fx);
+    float fx = -sinf(heading), fy = cosf(heading);  // the model's forward axis; right is (fy, -fx)
+    float f1 = reach(me, ox, oy, surface, fx, fy), f2 = reach(me, ox, oy, surface, -fx, -fy);
+    float r1 = reach(me, ox, oy, surface, fy, -fx), r2 = reach(me, ox, oy, surface, -fy, fx);
+    float a = f1 + f2, b = r1 + r2;
     float len = a > b ? a : b, wid = a > b ? b : a;
-    bool pool = len >= 1.8f && len <= 3.4f && wid >= 0.9f && wid <= 2.0f && len >= wid * 1.5f && len <= wid * 2.6f;
-    if (known.size() < 256) known.emplace_back(model, pool);
-    // Measured even when listed, once, so the log shows what the measuring makes of a known table.
-    char msg[200];
-    sprintf_s(msg, "PoolOverhead: table model 0x%016llX measures %.1f x %.1f m: %s", static_cast<unsigned long long>(model),
-              len, wid, pool ? "a pool table" : listed ? "not pool-table shaped, but in table_models" : "not a pool table");
+    bool shaped = len >= 1.8f && len <= 3.4f && wid >= 0.9f && wid <= 2.0f && len >= wid * 1.5f && len <= wid * 2.6f;
+    Shape sh{model, shaped || listed, (f1 - f2) * 0.5f, (r1 - r2) * 0.5f, a >= b};
+    char msg[240];
+    sprintf_s(msg,
+              "PoolOverhead: table model 0x%016llX measures %.2f x %.2f m (middle %.2f m forward, %.2f m right of "
+              "its origin): %s",
+              static_cast<unsigned long long>(model), len, wid, sh.midF, sh.midR,
+              shaped ? "a pool table" : listed ? "not pool-table shaped, but in table_models" : "not a pool table");
     logLine(msg);
-    return listed || pool;
+    if (known.size() >= 256) known.erase(known.begin());
+    known.push_back(sh);
+    return &known.back();
 }
 
 // A straight-down ray at (x, y) through the table surface. True with the table's
 // centre, surface height and heading when it hits an object whose origin is well
 // below the surface (a table, not a ball resting on it).
-bool probeTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
+bool probeTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& tyaw) {
     auto hit = vise::game::World(g_inv).raycast(Vec3{x, y, surface + 0.6f}, Vec3{x, y, surface - 0.6f}, -1, me, 7);
     if (!hit || !hit->hit) return false;
     NativeHandle obj = hit->entity;
@@ -289,18 +300,27 @@ bool probeTable(const NativeHandle& me, float x, float y, float surface, float& 
     if (o.z > hit->coords.z - 0.3f) return false;  // a ball or something else lying on the table
     float ox = o.x - x, oy = o.y - y;
     if (ox * ox + oy * oy > 2.5f * 2.5f) return false;
-    tx = o.x;
-    ty = o.y;
+    float th = call<float>(N::ENTITY::GET_ENTITY_HEADING, obj);
+    const Shape* sh = tableShape(me, obj, o.x, o.y, hit->coords.z, th);
+    if (!sh->pool && !g_anyTable) return false;
+    // Centre on the middle of the table's top, not the model's origin.
+    float fx = -sinf(th), fy = cosf(th);
+    tx = o.x + fx * sh->midF + fy * sh->midR;
+    ty = o.y + fy * sh->midF - fx * sh->midR;
     tz = hit->coords.z;
-    th = call<float>(N::ENTITY::GET_ENTITY_HEADING, obj);
-    return g_anyTable || isPoolTable(me, obj, tx, ty, tz, th);
+    // Always the same way round: the long sides across the screen, the model's forward end (or, for
+    // a table long along its right axis, its right end) on the right of the screen; flip turns it.
+    // Screen right is the yaw's right: a yaw of heading + 90 degrees puts forward on the right.
+    tyaw = sh->longForward ? th + 1.5707963f : th;
+    if (g_flip) tyaw += 3.1415927f;
+    return true;
 }
 
-bool findTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
+bool findTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& tyaw) {
     // Right where the game camera looks first; then a little to each side, in case a ball is there.
     static const float off[][2] = {{0, 0}, {0.2f, 0}, {-0.2f, 0}, {0, 0.2f}, {0, -0.2f}, {0.4f, 0.4f}, {-0.4f, -0.4f}};
     for (auto& d : off)
-        if (probeTable(me, x + d[0], y + d[1], surface, tx, ty, tz, th)) return true;
+        if (probeTable(me, x + d[0], y + d[1], surface, tx, ty, tz, tyaw)) return true;
     return false;
 }
 
@@ -325,12 +345,9 @@ bool overheadPose(Vec3& pos, float& yaw) {
     float ddx = hx - p.x, ddy = hy - p.y;
     if (ddx * ddx + ddy * ddy > 3.0f * 3.0f) return false;
     // Best: find the table under that point and square the view to it, long sides across the screen.
-    float tx, ty, tz, th;
-    if (findTable(me, hx, hy, surface, tx, ty, tz, th)) {
-        // Of the two yaws that put the table's length across the screen, the one facing the way
-        // the player looks: the player stays at the bottom of the picture.
-        float a = th + 1.5707963f, b = th - 1.5707963f;
-        yaw = angleGap(a, yaw) <= angleGap(b, yaw) ? a : b;
+    float tx, ty, tz, tyaw;
+    if (findTable(me, hx, hy, surface, tx, ty, tz, tyaw)) {
+        yaw = tyaw;
         pos = Vec3{tx, ty, tz + g_height};
         g_useFov = g_tableFov;
         return true;
