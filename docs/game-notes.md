@@ -3,7 +3,7 @@
 Read from the game executable's code (static disassembly, nothing run or changed). They hold for the
 image with time stamp `0x6AF783D4` and size `0xB06D000` only; the plugin checks both, plus five
 pieces of code byte for byte, before it reads anything, and turns 9-ball off if any differs.
-Nothing here has been seen running yet: the first in-game log confirms or corrects it.
+The pool simulation part was confirmed by the first in-game test (see below); the script runtime part has not been seen running.
 
 ## Pool natives (argument layouts from their handlers)
 
@@ -45,7 +45,79 @@ only) and, to undo a rack that did not hold, `_PLACE_POOL_BALLS(sim, false)`.
   `_SET_POOL_BALL_POSITION` does not, so the game's 8-ball script may still count the balls 10..15
   as on the table. Unverified what it makes of that.
 
+## Seen in the game (first test, 1.0.0)
+
+- The memory layout above read correctly: 16 balls, the opening rack at the listed places, pocket 0
+  from the native and from memory equal to the millimetre.
+- `_SET_POOL_BALL_POSITION` moved the object balls and took 10..15 out of play as described.
+- The frame counter (`+0xBD0CC`) is -1 before the first shot and restarts at every hit (-1 -> 1,
+  later 127 -> 1). That restart is what the plugin takes as "a shot was played".
+- The hit-pending byte (`+0xBD0DD`) was never seen set at a script tick: not usable.
+- Ball velocities keep their last value when the simulation stops stepping: not usable to tell
+  whether the balls are at rest. The plugin compares positions.
+- Shot events: frame 0 holds contacts between balls that touch in the rack; the cue ball's first
+  `ball` event names the ball it hit (the "other" field is a ball slot).
+- After a break that pocketed two balls, the game's script put the cue ball back on the head spot.
+- No new script thread starts with a pool game (6 threads before and after).
+
+## The script runtime (static analysis; nothing of this section has been seen running)
+
+The game does not use the old one-thread-per-script machine. Scripts are programs of bytecode run
+by an interpreter; script objects live in a garbage-collected heap; a few threads host everything.
+
+### Threads
+
+- Image RVA `0x9DF7858`: pointer to an array of thread pointers; `u16` count at RVA `0x9DF7860`.
+- Thread object: `+0x270` (and `+0x278`) program, `+0x2A8` pointer to a 0x2058-byte block,
+  `+0x2B0` / `+0x2B4` handles of script objects it runs, `+0x2B8` name hash (= program `+0x10`),
+  `+0x2E0` / `+0x2E8` start arguments, `+0x344` state byte (4, 5, 6 = ending, 7 = dead), `+0x348` id
+  (0 = free slot). Vtable at RVA `0x6308290`: `[1]` start with a program, `[3]` update.
+- Thread by id: open-addressing table at RVA `0x98C1848` (16-byte entries: id, pointer), mask from
+  the count at RVA `0x98C1840`.
+
+### Programs
+
+- Program object: `+0x10` name hash, `+0x14` kind (the thread code treats `<= 2` and `> 2`
+  differently), `+0xE8` base of the bytecode, `+0x144` count and `+0x148` pointer of a table of
+  24-byte entries (other programs or types it refers to).
+- The script store (RVA `0x9DD7BC8`): `+0x38` entries, `+0x40` entry size, `+0x60` in-use bits. Name
+  hash to slot: buckets at RVA `0x9DD7C58` (count at `0x9DD7C60`), nodes `{hash, slot, next}` at RVA
+  `0x9DD7C48`. The first pointer of an entry leads to an object with the program's id at `+0x10`;
+  whether that object is the program itself is not settled (research mode dumps it).
+
+### Memory
+
+- RVA `0xABCE178`: pointer to a 2 MB region; RVA `0xABCE1E8`: pointer to a 16 MB region with a card
+  table at RVA `0xABCE1F8` (one byte per 512 bytes). Every store of a pointer into the 2 MB region
+  marks a card of the 16 MB region: a young and an old generation of a script heap. Script
+  objects, and so the pool game's own variables, live there. Research mode calls them heap A and B.
+
+### The interpreter (RVA `0x3DE2550`)
+
+- Run state (`rbp`): `+0x08` thread, `+0x10` state, `+0x48` current call frame, `+0x70` locals,
+  `+0x90` top of the value stack (8-byte cells, grows up).
+- Call frame (0x38 bytes): `+0x00` instruction pointer, `+0x08` program, `+0x10` value stack at
+  entry, `+0x18` / `+0x20` locals. A call sets the instruction pointer to program `+0xE8` + offset.
+- An instruction is a 16-bit opcode followed by its operand bytes. The handler is
+  `table[(opcode * 0x3315) & 0xFFFF]`, table at RVA `0x6553900`, 530 entries (487 different
+  handlers), so opcode = handler number * 0x843D (mod 65536).
+- The operand bytes are scrambled: the interpreter takes the 8 bytes after the opcode and
+  computes `((byte[i] XOR key[i]) * 0x6D) AND 0xFF` with key `85 94 A7 B6 C1 D0 E3 F2`; handlers
+  read their operands from the result.
+- `tools\opcodes.json` lists, for every handler: its number, opcode value, address, how many
+  operand bytes it takes and which of them it reads. The lengths were derived by following each
+  handler to the place where it fetches the next instruction: 468 are certain, 40 are jumps
+  (a 1- or 4-byte relative offset, taken as relative to the start of the operands), 2 are
+  conditional forms, 20 are calls, returns and switches whose length is a guess. No handler has a
+  name yet; the first instructions of each are in the file.
+- Natives are called through a table, not by address from compiled code; the program or its
+  tables are expected to hold the natives' hashes or handler addresses, which is how research mode
+  recognises the pool game's programs.
+
 ## Not known
 
-The game's pool script could not be read (the script archive is not in a readable form), so its
-rules, turn handling, AI shot choice and reaction to moved balls are unknown until seen in play.
+- Which program is the pool game, where its variables are, and what they mean: research mode
+  (`research = 1`) writes the files to find out; `tools\nbresearch.py` reads them.
+- Whether the bytecode of a program is one block starting at `+0xE8`, and how long it is: the
+  dump takes everything up to the end of the memory region (at most 4 MB).
+- The scripts on disk could not be read (the archive is not in a readable form).

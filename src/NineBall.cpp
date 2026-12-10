@@ -6,13 +6,17 @@
 //   * Finds the pool game. The game keeps one "pool table simulation" per game of pool; the plugin
 //     reads the game's list of them (read-only, ReadProcessMemory on our own process, after checking
 //     that the game image is build 1.0.2.1 and that the code it relies on is byte for byte the same).
-//   * Asks 8-ball or 9-ball with the game's hint box (VISE::_SHOW_HINT). D-pad left/right and a
-//     confirm button, or the keys 8 and 9. Nothing pressed: 8-ball, and the plugin only watches.
+//   * The choice, before the break: the game's own small list menu (the one a fridge or a shop
+//     counter opens) with 8-Ball and 9-Ball, or the D-pad (ini), or the keys 8 and 9. Nothing
+//     chosen: 8-ball, and the plugin only watches.
 //   * 9-ball: puts the balls 1..9 in a diamond and takes 10..15 out of play, with the game's own
 //     MISC::_SET_POOL_BALL_POSITION, then calls every shot by the 9-ball rules from the game's own
 //     record of the shot (first ball hit, cushions, pockets), and puts the 9 back after a foul.
 //   * The game's 8-ball script still runs underneath: it decides who shoots, its own fouls and its
 //     own end of game. The plugin cannot change that; README.md says what that means in play.
+//
+//   * Research mode (ini, off by default; src\research.hpp): writes what the pool script is and
+//     what it keeps in memory to files, read-only, so a later version can take the rules over.
 //
 // Everything it sees and decides goes to vise.log with "NineBall:" in front.
 // Settings: NineBall.ini beside the .asi. The game facts this is built on: docs\game-notes.md.
@@ -49,7 +53,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.0.0";
+constexpr char kVersion[] = "1.1.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -70,14 +74,12 @@ void logf(const char* fmt, ...) {
 }
 
 // ---- settings --------------------------------------------------------------------------------------
-enum Mode { kAsk, kAlways8, kAlways9 };
-enum Confirm { kL3, kL1, kR1, kCreate, kDpadUp, kDpadDown };
-const char* const kConfirmNames[] = {"l3", "l1", "r1", "create", "dpad_up", "dpad_down"};
-const char* const kConfirmLabels[] = {"L3", "L1", "R1", "Create/View", "D-pad UP", "D-pad DOWN"};
+enum Mode { kChoose, kAlways8, kAlways9 };
+enum Picker { kPickMenu, kPickDpad };
 
-Mode g_mode = kAsk;
-int g_promptMs = 8000;
-Confirm g_confirm = kL3;
+Mode g_mode = kChoose;
+Picker g_picker = kPickMenu;
+int g_menuMs = 6000;
 int g_key8 = '8', g_key9 = '9';
 float g_tableDist = 4.0f;
 bool g_randomRack = true, g_swap89 = false, g_hud = true;
@@ -126,19 +128,17 @@ bool usableKey(int vk) {
     return true;
 }
 
+bool g_researchWanted, g_researchFull;
+
 void loadSettings() {
     std::wstring ini = pluginDir() + L"NineBall.ini";
-    std::wstring mode = iniStr(ini, L"game", L"mode", L"ask");
+    std::wstring mode = iniStr(ini, L"game", L"mode", L"choose");
     if (mode == L"8" || _wcsicmp(mode.c_str(), L"8ball") == 0) g_mode = kAlways8;
     else if (mode == L"9" || _wcsicmp(mode.c_str(), L"9ball") == 0) g_mode = kAlways9;
-    else g_mode = kAsk;
-    g_promptMs = std::clamp(iniInt(ini, L"game", L"prompt_seconds", 8), 3, 30) * 1000;
-    std::wstring c = iniStr(ini, L"game", L"confirm_button", L"l3");
-    for (int i = 0; i < 6; i++) {
-        wchar_t w[16];
-        swprintf_s(w, L"%hs", kConfirmNames[i]);
-        if (_wcsicmp(c.c_str(), w) == 0) g_confirm = static_cast<Confirm>(i);
-    }
+    else g_mode = kChoose;  // "choose", and "ask" from version 1.0
+    std::wstring picker = iniStr(ini, L"game", L"picker", L"menu");
+    g_picker = _wcsicmp(picker.c_str(), L"dpad") == 0 ? kPickDpad : kPickMenu;
+    g_menuMs = std::clamp(iniInt(ini, L"game", L"menu_seconds", 6), 2, 20) * 1000;
     int k8 = iniInt(ini, L"game", L"key_8ball", '8'), k9 = iniInt(ini, L"game", L"key_9ball", '9');
     g_key8 = k8 == 0 ? 0 : usableKey(k8) ? k8 : '8';
     g_key9 = k9 == 0 ? 0 : usableKey(k9) ? k9 : '9';
@@ -150,6 +150,8 @@ void loadSettings() {
     g_log8 = iniInt(ini, L"debug", L"log_8ball_shots", 1) != 0;
     g_logThreads = iniInt(ini, L"debug", L"log_script_threads", 1) != 0;
     g_verbose = iniInt(ini, L"debug", L"verbose", 1) != 0;
+    g_researchWanted = iniInt(ini, L"research", L"research", 0) != 0;
+    g_researchFull = iniInt(ini, L"research", L"full_heap_every_snapshot", 0) != 0;
 }
 
 // ---- the pad: DualSense from its HID reports, an Xbox pad through XInput ---------------------------
@@ -298,18 +300,6 @@ Pad readPad() {
         p.create = p.create || (b & XINPUT_GAMEPAD_BACK);
     }
     return p;
-}
-
-bool confirmHeld(const Pad& p) {
-    switch (g_confirm) {
-        case kL3: return p.l3;
-        case kL1: return p.l1;
-        case kR1: return p.r1;
-        case kCreate: return p.create;
-        case kDpadUp: return p.up;
-        case kDpadDown: return p.down;
-    }
-    return false;
 }
 
 // A key, only while the game's window is the one in front.
@@ -689,9 +679,146 @@ void logNewThreads() {
          n ? s.c_str() : " none");
 }
 
+// ---- the game's list menu (the small list a fridge or a shop counter opens) ---------------------------
+// Driven the way VISE's own scripts\lib\list_menu_helpers.luau does it: two text labels are lent our
+// words, the rows are inserted, the list is opened in mid-screen; up/down/accept/cancel are the
+// game's own menu controls. Gameplay input is off while the list is open, so it never stays open
+// longer than menu_seconds.
+constexpr uint32_t kMenuLabel[2] = {vise::game::joaat32("INTERACT_DEFUSE"), vise::game::joaat32("INTERACT_THREATEN")};
+constexpr uint32_t kMenuUp = vise::game::joaat32("INPUT_GAME_MENU_UP"), kMenuDown = vise::game::joaat32("INPUT_GAME_MENU_DOWN");
+constexpr uint32_t kMenuAccept = vise::game::joaat32("INPUT_GAME_MENU_ACCEPT"), kMenuCancel = vise::game::joaat32("INPUT_GAME_MENU_CANCEL");
+const char* const kMenuWords[2] = {"8-Ball", "9-Ball"};
+
+bool g_menuOpen, g_menuFailed, g_labelsLent;
+int g_menuRow, g_menuSync;
+ULONGLONG g_menuUntil;
+uint64_t g_setLabel, g_clearLabel;
+int g_labelNatives;  // 0 not looked up, 1 there, 2 not there
+
+bool labelNatives() {
+    if (g_labelNatives == 0)
+        g_labelNatives = g_host.resolve_native_name("VISE::_SET_TEXT_LABEL", &g_setLabel) == VISE_OK && g_setLabel &&
+                                 g_host.resolve_native_name("VISE::_CLEAR_TEXT_LABEL", &g_clearLabel) == VISE_OK && g_clearLabel
+                             ? 1
+                             : 2;
+    return g_labelNatives == 1;
+}
+
+void giveLabelsBack() {
+    if (!g_labelsLent || !labelNatives()) return;
+    for (uint32_t label : kMenuLabel) {
+        vise::NativeCall nc;
+        nc.push_u32(label);
+        (void)g_inv.call_raw(g_clearLabel, nc);
+    }
+    g_labelsLent = false;
+}
+
+void menuClose(const char* why) {
+    if (g_menuOpen) {
+        bool ok = g_inv.invoke_void(N::HUD::_CLOSE_LIST_MENU);
+        logf("menu: closed (%s)%s", why, ok ? "" : ": the close call FAILED");
+        g_menuOpen = false;
+    }
+    giveLabelsBack();
+}
+
+bool menuOpen(ULONGLONG now) {
+    if (g_menuFailed) return false;
+    const char* step = "text labels are not offered by this VISE";
+    bool ok = labelNatives();
+    if (ok) {
+        g_labelsLent = true;
+        for (int i = 0; i < 2 && ok; i++) {
+            vise::NativeCall nc;
+            nc.push_u32(kMenuLabel[i]);
+            nc.push_u64(reinterpret_cast<uintptr_t>(kMenuWords[i]));
+            ok = g_inv.call_raw(g_setLabel, nc) && nc.return_bool();
+            step = "a text label could not be set";
+        }
+    }
+    if (ok) {
+        ok = g_inv.invoke_void(N::TASK::_TASK_CLEAR_LIST_MENU_ITEMS);
+        step = "the list could not be emptied";
+    }
+    for (int i = 0; i < 2 && ok; i++) {
+        vise::NativeCall text;  // HUD::_CREATE_LOCALIZED_TEXT(0, label, 0) -> text
+        text.push_i32(0);
+        text.push_u32(kMenuLabel[i]);
+        text.push_u64(0);
+        step = "the game made no text for a row";
+        ok = g_inv.call_raw(N::HUD::_CREATE_LOCALIZED_TEXT, text) && text.return_u64() != 0;
+        if (!ok) break;
+        vise::NativeCall row;  // HUD::_INSERT_LIST_MENU_ITEM(text, true, enabled, true, -1)
+        row.push_u64(text.return_u64());
+        row.push_bool(true);
+        row.push_bool(true);
+        row.push_bool(true);
+        row.push_i32(-1);
+        step = "a row could not be added";
+        ok = g_inv.call_raw(N::HUD::_INSERT_LIST_MENU_ITEM, row);
+    }
+    if (ok) {
+        (void)g_inv.invoke_void(N::HUD::_SET_ENTITY_LIST_MENU_HIGHLIGHT, static_cast<int32_t>(0));
+        vise::NativeCall open;  // HUD::_OPEN_LIST_MENU_AT_COORDS(0, 0, 0, 0.0, 0): a plain list in mid-screen
+        open.push_vec3(Vec3{0.0f, 0.0f, 0.0f});
+        open.push_f32(0.0f);
+        open.push_i32(0);
+        step = "the list could not be opened";
+        ok = g_inv.call_raw(N::HUD::_OPEN_LIST_MENU_AT_COORDS, open);
+    }
+    if (!ok) {
+        logf("menu: not shown: %s; the D-pad is used instead", step);
+        (void)g_inv.invoke_void(N::TASK::_TASK_CLEAR_LIST_MENU_ITEMS);
+        giveLabelsBack();
+        g_menuFailed = true;
+        return false;
+    }
+    g_menuOpen = true;
+    g_menuRow = 0;
+    g_menuSync = 5;  // a highlight set just before opening is sometimes ignored: set it again soon
+    g_menuUntil = now + g_menuMs;
+    logf("menu: shown (8-Ball, 9-Ball), closes by itself after %d s", g_menuMs / 1000);
+    return true;
+}
+
+bool menuPressed(uint32_t control) {
+    auto v = g_inv.try_call<bool>(N::PAD::IS_CONTROL_JUST_PRESSED, static_cast<int32_t>(0), control);
+    return v.has_value() && *v;
+}
+
+// 0 nothing yet; 8 or 9 picked. Back and the time-out are 8.
+int menuTick(ULONGLONG now) {
+    if (!g_menuOpen) return 0;
+    bool up = menuPressed(kMenuUp), down = menuPressed(kMenuDown);
+    if (up != down) {
+        g_menuRow ^= 1;  // two rows, and the game wraps at both ends
+        g_menuSync = 15;
+        g_menuUntil = now + g_menuMs;
+        logf("menu: %s highlighted", kMenuWords[g_menuRow]);
+    }
+    if (menuPressed(kMenuAccept)) {
+        int game = g_menuRow == 1 ? 9 : 8;
+        menuClose("picked");
+        return game;
+    }
+    if (menuPressed(kMenuCancel)) {
+        menuClose("back");
+        return 8;
+    }
+    if (now >= g_menuUntil) {
+        menuClose("not answered in time");
+        return 8;
+    }
+    if (g_menuSync > 0 && --g_menuSync == 0) (void)g_inv.invoke_void(N::HUD::_SET_ENTITY_LIST_MENU_HIGHLIGHT, static_cast<int32_t>(g_menuRow));
+    return 0;
+}
+
+#include "research.hpp"
+
 // ---- following one pool game -----------------------------------------------------------------------
-enum Phase { kIdle, kPrompt, kWait9, kPlay9, kOver9, kWatch8 };
-const char* const kPhaseNames[] = {"idle", "prompt", "waiting to rack", "9-ball", "9-ball over", "8-ball"};
+enum Phase { kIdle, kPre, kPlay9, kOver9, kWatch8 };
+const char* const kPhaseNames[] = {"idle", "before the break", "9-ball", "9-ball over", "8-ball"};
 
 Phase g_phase = kIdle;
 SimRef g_sim;
@@ -702,28 +829,27 @@ ULONGLONG g_nextScan, g_nextThreads;
 bool g_scanned;                     // one look at the sim list has been taken
 int g_farLoggedId = -1;
 
-// the choice
-int g_sel = 8;
-ULONGLONG g_deadline;
-bool g_wasLeft, g_wasRight, g_wasConfirm, g_wasKey8, g_wasKey9;
-Snap g_baseline;                    // the balls when the game was first seen whole
+// before the break
+bool g_nine;                        // the 9-ball rack is on the table
+bool g_mayChoose;                   // mode = choose: the menu, the D-pad or the keys may change the game
+bool g_dpadOn;                      // the D-pad is listened to
+bool g_pending9;                    // 9-ball is wanted; waiting until the table can be racked
+ULONGLONG g_pendingUntil, g_pendingNext;
+bool g_wasLeft, g_wasRight, g_wasKey8, g_wasKey9;
+Snap g_baseline;                    // the game's own layout: where 8-ball goes back to
 
 // the shot in progress
-bool g_inShot, g_hitSeen, g_shotMoved, g_leftRack, g_velTrust = true;
-ULONGLONG g_shotStart, g_lastMove, g_lastCueLog;
+bool g_inShot, g_shotMoved, g_leftRack;
+ULONGLONG g_shotStart, g_lastMove, g_lastCueLog, g_lastDriftLog;
 int g_shots;                        // shots seen in this game
 bool g_sawShot;
-const char* g_trigger = "";
 
 // 9-ball
 nb::Roles g_roles;
-nb::RackPlan g_plan;
-bool g_verify;
+nb::RackPlan g_plan;                // the layout last put on the table by the plugin
+bool g_verify;                      // check on the next tick that it is there
 int g_reracks, g_reparks;
-ULONGLONG g_rackTime;
 int g_ruled;
-
-void leave(const char* why);
 
 void logBalls(const char* what, const Snap& s) {
     for (int half = 0; half < 2; half++) {
@@ -736,6 +862,19 @@ void logBalls(const char* what, const Snap& s) {
         }
         logf("balls %s [%s]%s", what, half ? "8-15" : "0-7", line);
     }
+}
+
+// The state in one line, for the research files.
+const char* facts(const Snap& s) {
+    static char buf[420];
+    unsigned on = 0, pocketed = 0;
+    for (int i = 0; i < nb::kBalls; i++) {
+        on |= (s.b[i].on ? 1u : 0u) << i;
+        pocketed |= (s.b[i].pocket >= 0 ? 1u : 0u) << i;
+    }
+    sprintf_s(buf, "phase=%s nine=%d shot=%d ruled=%d aiming=%d cue_active=%d frame=%d on_table=0x%04X pocketed=0x%04X cue_ball=(%.3f,%.3f)",
+              kPhaseNames[g_phase], g_nine, g_shots, g_ruled, s.aiming, s.cue, s.frame, on, pocketed, s.b[0].x, s.b[0].y);
+    return buf;
 }
 
 nb::TableState tableState(const Snap& s) {
@@ -760,17 +899,32 @@ bool isDefaultRack(const Snap& s) {
     return true;
 }
 
-// An object ball has left where it stood when the game was first seen: the break has been taken.
-bool movedFromBaseline(const Snap& s) {
+bool sameObjectBalls(const Snap& a, const Snap& b) {
     for (int i = 1; i < nb::kBalls; i++) {
-        if (!s.b[i].on) return true;
-        if (std::fabs(s.b[i].x - g_baseline.b[i].x) > 0.005f || std::fabs(s.b[i].y - g_baseline.b[i].y) > 0.005f) return true;
+        if (a.b[i].on != b.b[i].on) return false;
+        if (a.b[i].on && (std::fabs(a.b[i].x - b.b[i].x) > 0.005f || std::fabs(a.b[i].y - b.b[i].y) > 0.005f)) return false;
     }
-    return false;
+    return true;
+}
+
+// The object balls are where the plan put them.
+int planMismatches(const Snap& s, bool log) {
+    int wrong = 0;
+    for (int slot = 1; slot < nb::kBalls; slot++) {
+        const Ball& b = s.b[slot];
+        bool ok = g_plan.parked[slot] ? !b.on
+                                      : b.on && std::fabs(b.x - g_plan.pos[slot].x) < 0.002f && std::fabs(b.y - g_plan.pos[slot].y) < 0.002f;
+        if (ok) continue;
+        wrong++;
+        if (log)
+            logf("rack: slot %d is %s at (%+.4f,%+.4f,%+.4f), wanted %s (%+.4f,%+.4f)", slot, b.on ? "on the table" : "off the table", b.x, b.y,
+                 b.z, g_plan.parked[slot] ? "out of play" : "on the table at", g_plan.pos[slot].x, g_plan.pos[slot].y);
+    }
+    return wrong;
 }
 
 // The pockets as the game's native gives them against the same from the table read from memory:
-// if they agree, the natives and the memory are talking about the same table, and the rack is laid
+// if they agree, the natives and the memory are talking about the same table, and a rack is laid
 // out in the right place. Returns the largest difference in metres, or a negative number if the
 // native gave nothing or the simulation has no pockets yet.
 float pocketCheck(const SimRef& sim, const Snap& s) {
@@ -785,138 +939,70 @@ float pocketCheck(const SimRef& sim, const Snap& s) {
         toWorld(s, nb::kPocket[i].x, nb::kPocket[i].y, mx, my);
         worst = std::max(worst, std::max(std::fabs(w[0] - mx), std::fabs(w[1] - my)));
     }
-    // The table's axes must be unit length and square to each other, and the table level.
+    // The table's axes must be unit length and square to each other.
     float lr = std::hypot(s.right[0], s.right[1]), lf = std::hypot(s.fwd[0], s.fwd[1]);
     float dot = s.right[0] * s.fwd[0] + s.right[1] * s.fwd[1];
     if (std::fabs(lr - 1.0f) > 0.01f || std::fabs(lf - 1.0f) > 0.01f || std::fabs(dot) > 0.01f) return -4.0f;
     return worst;
 }
 
-// Before the choice is made or the rack is set: has an object ball been moved by a shot? Object balls
-// that change place with no shot seen are the game still setting up: that becomes the new baseline.
-bool breakTaken(const Snap& s) {
-    if (!movedFromBaseline(s)) return false;
-    if (g_shots > 0) return true;
-    if (!allOn(s)) return true;
-    logf("game: the game placed the balls again before any shot; taking that as the opening layout");
-    logBalls("placed again", s);
-    g_baseline = s;
-    return false;
-}
-
 void resetShotTracking() {
     g_inShot = false;
-    g_hitSeen = false;
+    g_shotMoved = false;
     g_prevValid = false;
     g_restValid = false;
-    g_trigger = "";
 }
 
-void startPrompt(ULONGLONG now) {
-    g_phase = kPrompt;
-    g_sel = 8;
-    g_deadline = now + g_promptMs;
-    g_nextOpen = 0;
-    Pad p = readPad();
-    g_wasLeft = p.left;
-    g_wasRight = p.right;
-    g_wasConfirm = confirmHeld(p);
-    g_wasKey8 = keyHeld(g_key8);
-    g_wasKey9 = keyHeld(g_key9);
-    char body[300];
-    sprintf_s(body, "D-pad LEFT: 8-ball. D-pad RIGHT: 9-ball. Then %s to confirm. Keyboard: %c or %c. 8-ball if nothing is chosen in %d seconds.",
-              kConfirmLabels[g_confirm], g_key8 ? static_cast<char>(MapVirtualKeyW(g_key8, MAPVK_VK_TO_CHAR) & 0x7F) : '-',
-              g_key9 ? static_cast<char>(MapVirtualKeyW(g_key9, MAPVK_VK_TO_CHAR) & 0x7F) : '-', g_promptMs / 1000);
-    logf("prompt: shown for %d s (DualSense %s)", g_promptMs / 1000, g_dsValid ? "read" : g_hid != INVALID_HANDLE_VALUE ? "open" : "not found yet");
-    hint("POOL: 8-BALL OR 9-BALL?", body, static_cast<float>(g_promptMs) / 1000.0f);
-}
-
-void choose(int game, const char* how, ULONGLONG now) {
+void stopChoosing(const char* why) {
+    menuClose(why);
     hidClose();
-    logf("choice: %d-ball (%s)", game, how);
-    if (game == 9) {
-        g_phase = kWait9;
-        g_deadline = now + 15000;
-        hint("9-BALL", "Setting up the rack...", 3.0f);
-    } else {
-        g_phase = kWatch8;
-        hint("8-BALL", "The game's own 8-ball. NineBall only watches.", 4.0f);
-    }
-}
-
-// Following a simulation from now on.
-void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
-    g_sim = sim;
-    g_baseline = s;
-    g_shots = 0;
-    g_sawShot = false;
-    g_leftRack = false;
-    g_ruled = 0;
-    g_reracks = 0;
-    g_reparks = 0;
-    g_verify = false;
-    g_readFails = 0;
-    resetShotTracking();
-    g_roles.swap89 = g_swap89;
-    if (!fresh) {
-        g_phase = kWatch8;
-        logf("game: sim %d is already under way (not in the opening rack): left as it is, 8-ball", sim.id);
-        return;
-    }
-    if (g_mode == kAlways8) {
-        g_phase = kWatch8;
-        logf("choice: 8-ball (mode = 8 in NineBall.ini)");
-    } else if (g_mode == kAlways9) {
-        g_phase = kWait9;
-        g_deadline = now + 15000;
-        logf("choice: 9-ball (mode = 9 in NineBall.ini)");
-        hint("9-BALL", "Setting up the rack...", 3.0f);
-    } else {
-        startPrompt(now);
-    }
-}
-
-void leave(const char* why) {
-    logf("game: sim %d left (%s); it was in '%s' with %d shot(s) seen, %d ruled", g_sim.id, why, kPhaseNames[g_phase], g_shots, g_ruled);
-    if (g_restValid) logBalls("at the last reading", g_rest);
-    hidClose();
-    g_phase = kIdle;
-    g_sim = SimRef{};
-    resetShotTracking();
+    g_dpadOn = false;
+    g_mayChoose = false;
+    g_pending9 = false;
 }
 
 // Something is not as expected: stop touching the game, keep watching it as 8-ball.
 void standDown(const char* why) {
     logf("stand down: %s; the game is left alone from here (8-ball)", why);
-    hidClose();
+    stopChoosing("stand down");
     g_phase = kWatch8;
     g_verify = false;
 }
 
-// ---- the 9-ball rack -------------------------------------------------------------------------------
-bool applyRack(const Snap& s, bool whole) {
+// ---- the racks -------------------------------------------------------------------------------------
+bool applyPlan(const Snap& s, bool onlyParked) {
     int moved = 0;
     for (int slot = 1; slot < nb::kBalls; slot++) {
-        if (!whole && !g_plan.parked[slot]) continue;
+        if (onlyParked && !g_plan.parked[slot]) continue;
         float wx, wy;
         toWorld(s, g_plan.pos[slot].x, g_plan.pos[slot].y, wx, wy);
         if (!nativeSetBall(g_sim.id, slot, wx, wy)) {
             logf("rack: the call for slot %d failed after %d ball(s) were moved", slot, moved);
-            if (moved > 0 && whole) {
+            if (moved > 0 && !onlyParked) {
                 bool ok = nativeDefaultRack(g_sim.id);
                 logf("rack: asked the game for its own 8-ball rack again: %s", ok ? "call made" : "call failed");
             }
             return false;
         }
         moved++;
-        if (g_verbose && whole)
-            logf("rack: slot %d (plays the %d) -> table (%+.4f,%+.4f) world (%.3f,%.3f)%s", slot, g_roles.roleOf(slot),
-                 g_plan.pos[slot].x, g_plan.pos[slot].y, wx, wy, g_plan.parked[slot] ? " out of play" : "");
+        if (g_verbose && !onlyParked)
+            logf("rack: slot %d -> table (%+.4f,%+.4f) world (%.3f,%.3f)%s", slot, g_plan.pos[slot].x, g_plan.pos[slot].y, wx, wy,
+                 g_plan.parked[slot] ? " out of play" : "");
     }
     return true;
 }
 
-void rackNine(const Snap& s, ULONGLONG now) {
+// 9-ball on the table. False: not possible now (said in the log).
+bool rackNine(const Snap& s, ULONGLONG now) {
+    if (!allOn(s) || !s.table || g_inShot) {
+        logf("rack: not now (balls with objects %d, on the table %d, table %d, shot in progress %d)", s.objs, s.onCount, s.table, g_inShot);
+        return false;
+    }
+    float diff = pocketCheck(g_sim, s);
+    if (diff < 0.0f || diff >= 0.003f) {
+        logf("rack: the table from natives and from memory do not agree (%.4f): no 9-ball rack", diff);
+        return false;
+    }
     int order[7] = {2, 3, 4, 5, 6, 7, 8};
     if (g_randomRack) {
         LARGE_INTEGER q;
@@ -924,115 +1010,138 @@ void rackNine(const Snap& s, ULONGLONG now) {
         std::mt19937 rng(static_cast<uint32_t>(q.QuadPart ^ (q.QuadPart >> 32) ^ now));
         std::shuffle(order, order + 7, rng);
     }
-    if (!nb::makeRack(g_roles, order, g_plan)) {
-        standDown("the rack could not be laid out");
-        return;
-    }
-    logBalls("before the 9-ball rack", s);
-    if (!applyRack(s, true)) {
+    if (!nb::makeRack(g_roles, order, g_plan)) return false;
+    logf("rack: table check %.4f m; setting the 9-ball rack (2-8 in the order %d %d %d %d %d %d %d)", diff, order[0], order[1], order[2],
+         order[3], order[4], order[5], order[6]);
+    if (!applyPlan(s, false)) {
         standDown("the game did not take the 9-ball rack");
-        hint("9-BALL", "Could not set up the rack: playing 8-ball. See vise.log.", 6.0f);
-        return;
+        return false;
     }
-    g_phase = kPlay9;
+    g_nine = true;
     g_verify = true;
-    g_rackTime = now;
     resetShotTracking();
+    return true;
+}
+
+// Back to the game's own layout, as it stood when the game was found.
+bool rackEight(const Snap& s) {
+    if (g_inShot) return false;
+    for (int slot = 1; slot < nb::kBalls; slot++) {
+        g_plan.pos[slot] = nb::XY{g_baseline.b[slot].x, g_baseline.b[slot].y};
+        g_plan.parked[slot] = false;
+    }
+    logf("rack: putting the game's own 8-ball rack back");
+    if (!applyPlan(s, false)) {
+        standDown("the game did not take its 8-ball rack back");
+        return false;
+    }
+    g_nine = false;
+    g_verify = true;
+    resetShotTracking();
+    return true;
 }
 
 void verifyRack(const Snap& s) {
     g_verify = false;
-    int wrong = 0;
-    for (int slot = 1; slot < nb::kBalls; slot++) {
-        const Ball& b = s.b[slot];
-        bool ok = g_plan.parked[slot] ? !b.on
-                                      : b.on && std::fabs(b.x - g_plan.pos[slot].x) < 0.002f && std::fabs(b.y - g_plan.pos[slot].y) < 0.002f;
-        if (!ok) {
-            wrong++;
-            logf("rack: slot %d is %s at (%+.4f,%+.4f,%+.4f), wanted %s (%+.4f,%+.4f)", slot, b.on ? "on the table" : "off the table",
-                 b.x, b.y, b.z, g_plan.parked[slot] ? "out of play" : "on the table at", g_plan.pos[slot].x, g_plan.pos[slot].y);
-        }
-    }
-    logBalls("after the 9-ball rack", s);
+    int wrong = planMismatches(s, true);
+    logBalls(g_nine ? "after the 9-ball rack" : "after the 8-ball rack", s);
     if (wrong) {
         bool ok = nativeDefaultRack(g_sim.id);
-        logf("rack: %d ball(s) are not where the rack put them; asked the game for its own 8-ball rack again: %s", wrong,
-             ok ? "call made" : "call failed");
-        standDown("the 9-ball rack did not hold");
-        hint("9-BALL", "The rack did not hold: back to 8-ball. See vise.log.", 6.0f);
+        logf("rack: %d ball(s) are not where the rack put them; asked the game for its own 8-ball rack: %s", wrong, ok ? "call made" : "call failed");
+        g_nine = false;
+        standDown("the rack did not hold");
+        hint("POOL", "8-ball (the rack could not be changed)", 3.0f);
         return;
     }
-    logf("rack: 9-ball rack verified: 1 on the foot spot, 9 in the middle%s, slots 10-15 out of play",
-         g_swap89 ? " (the black 8-ball plays the 9, the striped 9 plays the 8)" : "");
-    hint("9-BALL", g_swap89 ? "Racked. Hit the lowest ball first. The black ball is the 9 in this game; the striped 9 counts as the 8."
-                            : "Racked. Hit the lowest ball first: the 1. Pocket the 9 on a legal shot to win.",
-         7.0f);
+    if (g_nine) {
+        logf("rack: 9-ball rack verified: 1 on the foot spot, 9 in the middle%s, slots 10-15 out of play",
+             g_swap89 ? " (the black 8-ball plays the 9, the striped 9 plays the 8)" : "");
+        hint("9-BALL", g_swap89 ? "Lowest ball first. The black ball is the 9." : "Lowest ball first. The 9 wins.", 2.5f);
+    } else {
+        logf("rack: 8-ball rack verified");
+        hint("8-BALL", "The game's own rack.", 2.0f);
+    }
+}
+
+// The player's choice (or the ini's). Only before the break.
+void wantGame(int game, const char* how, const Snap& s, ULONGLONG now) {
+    logf("choice: %d-ball (%s)", game, how);
+    if (game == 9) {
+        if (g_nine) return;
+        if (!rackNine(s, now) && g_phase == kPre) {
+            g_pending9 = true;  // the table is not ready yet: keep trying for a while
+            g_pendingUntil = now + 15000;
+        }
+    } else {
+        g_pending9 = false;
+        if (g_nine) rackEight(s);
+        else if (g_dpadOn) hint("8-BALL", "The game's own rack.", 2.0f);
+    }
 }
 
 // ---- shots -----------------------------------------------------------------------------------------
 enum ShotEvent { kNone, kStarted, kEnded };
 
+// A shot starts when the game restarts its frame counter (it does at every hit of the cue ball) and
+// is over when no ball on the table has changed place for rest_ms. Ball velocities are not used:
+// the game leaves the last value in them when it stops simulating.
 ShotEvent trackShot(const Snap& s, ULONGLONG now) {
-    bool moving = false;
-    float fastest = 0.0f;
-    for (int i = 0; i < nb::kBalls; i++) {
-        if (!s.b[i].on) continue;
-        if (g_velTrust) {
-            float v = std::sqrt(s.b[i].vx * s.b[i].vx + s.b[i].vy * s.b[i].vy);
-            fastest = std::max(fastest, v);
-            if (v > 0.01f) moving = true;
+    bool moved = false, cueJump = false;
+    if (g_prevValid) {
+        for (int i = 0; i < nb::kBalls; i++) {
+            const Ball& a = g_prev.b[i];
+            const Ball& b = s.b[i];
+            if (a.on != b.on) moved = true;
+            else if (b.on && (std::fabs(b.x - a.x) > 0.0001f || std::fabs(b.y - a.y) > 0.0001f)) moved = true;
         }
-        if (g_inShot && g_prevValid && g_prev.b[i].on &&
-            (std::fabs(s.b[i].x - g_prev.b[i].x) > 0.0001f || std::fabs(s.b[i].y - g_prev.b[i].y) > 0.0001f))
-            moving = true;
+        float dx = s.b[0].x - g_prev.b[0].x, dy = s.b[0].y - g_prev.b[0].y;
+        cueJump = dx * dx + dy * dy > 0.02f * 0.02f || s.b[0].on != g_prev.b[0].on;
     }
-    bool frameBack = g_prevValid && s.frame < g_prev.frame;  // the game sets the frame count to 0 at a hit
-    bool hitEdge = s.hit && g_prevValid && !g_prev.hit;       // only the flag coming on: it may stay on
+    bool hit = g_prevValid && s.frame >= 0 && s.frame != g_prev.frame && (s.frame < g_prev.frame || g_prev.frame < 0);
     if (g_prevValid && s.hit != g_prev.hit) logf("turn: hit flag %d->%d (frame %d)", g_prev.hit, s.hit, s.frame);
     if (!g_inShot) {
-        const char* trig = hitEdge ? "hit flag" : frameBack ? "frame count went back" : fastest > 0.05f ? "a ball is moving" : nullptr;
-        if (!trig) {
+        if (!hit) {
             // Not a shot: note what the game does between shots.
             if (g_prevValid) {
-                if (s.aiming != g_prev.aiming || s.cue != g_prev.cue)
+                if (s.aiming != g_prev.aiming || s.cue != g_prev.cue) {
                     logf("turn: aiming %d->%d, cue %d->%d (frame %d)", g_prev.aiming, s.aiming, g_prev.cue, s.cue, s.frame);
-                float dx = s.b[0].x - g_prev.b[0].x, dy = s.b[0].y - g_prev.b[0].y;
-                if ((dx * dx + dy * dy > 0.02f * 0.02f || s.b[0].on != g_prev.b[0].on) && now - g_lastCueLog > 1000) {
+                    research::event(s.aiming != g_prev.aiming ? (s.aiming ? "aiming_on" : "aiming_off") : (s.cue ? "cue_on" : "cue_off"), facts(s));
+                }
+                if (cueJump && now - g_lastCueLog > 1500) {
                     g_lastCueLog = now;
                     logf("cue ball: put at (%+.3f,%+.3f) %s by the game with no shot in progress (was (%+.3f,%+.3f) %s)", s.b[0].x, s.b[0].y,
                          s.b[0].on ? "on" : "off", g_prev.b[0].x, g_prev.b[0].y, g_prev.b[0].on ? "on" : "off");
+                    research::event("cue_ball_moved", facts(s));
+                } else if (moved && !cueJump && now - g_lastDriftLog > 3000) {
+                    g_lastDriftLog = now;
+                    logf("balls: something moved with no hit seen (frame %d)", s.frame);
                 }
             }
-            g_rest = s;
-            g_restValid = true;
+            if (!moved) {
+                g_rest = s;
+                g_restValid = true;
+            }
             return kNone;
         }
         g_inShot = true;
-        g_trigger = trig;
-        g_hitSeen = s.hit || frameBack || (g_restValid && g_rest.frame == 0 && s.frame > 0);
-        g_shotMoved = moving;
+        g_shotMoved = moved;
         g_shotStart = now;
         g_lastMove = now;
         g_before = g_restValid ? g_rest : g_prevValid ? g_prev : s;
         g_shots++;
         g_sawShot = true;
-        logf("shot %d: started (%s): power %.3f, heading %.3f, frame %d, fastest ball %.2f m/s", g_shots, trig, s.power, s.heading,
-             s.frame, fastest);
+        logf("shot %d: hit (frame counter %d -> %d): power %.3f, heading %.3f", g_shots, g_prev.frame, s.frame, s.power, s.heading);
         return kStarted;
     }
-    if (s.hit || frameBack || (g_before.frame == 0 && s.frame > 0)) g_hitSeen = true;
-    if (frameBack && now - g_shotStart > 500) logf("shot %d: another hit while the balls were still moving", g_shots);
-    if (moving) {
+    if (hit && now - g_shotStart > 500) logf("shot %d: another hit while the balls were still moving (frame %d -> %d)", g_shots, g_prev.frame, s.frame);
+    if (moved) {
         g_lastMove = now;
         g_shotMoved = true;
     }
-    // A hit with nothing moving yet: give the balls five seconds to start.
-    if (!g_shotMoved && now - g_shotStart < 5000) g_lastMove = now;
-    bool timeout = now - g_shotStart > 90000;
-    if (timeout && g_velTrust && moving) {
-        g_velTrust = false;  // the velocity values never settle: they are not what they were taken for
-        logf("shot %d: still 'moving' after 90 s: ball velocities are ignored from here on", g_shots);
-    }
+    // A hit with nothing moving yet: give the balls three seconds to start.
+    if (!g_shotMoved && now - g_shotStart < 3000) g_lastMove = now;
+    bool timeout = now - g_shotStart > 45000;
+    if (timeout) logf("shot %d: still not at rest after 45 s: taken as over", g_shots);
     if ((now - g_lastMove >= static_cast<ULONGLONG>(g_restMs) && now - g_shotStart >= 400) || timeout) {
         g_inShot = false;
         return kEnded;
@@ -1074,10 +1183,9 @@ void describeShot(const nb::ShotFacts& f, const Snap& s, ULONGLONG now) {
     int n = 0;
     for (int i = 0; i < nb::kBalls; i++)
         if (nb::wentDown(i, tableState(g_before), tableState(s), f)) n += sprintf_s(down + n, sizeof(down) - n, " %d", i);
-    logf("shot %d: ended after %llu ms (trigger: %s, hit confirmed: %d, frame %d): first ball hit: slot %d at frame %d; cushion after contact: %d; "
-         "cue ball cushions: %d; slots down:%s",
-         g_shots, static_cast<unsigned long long>(now - g_shotStart), g_trigger, g_hitSeen, s.frame, f.firstHit, f.contactFrame, f.railAfter,
-         f.cushions[0], n ? down : " none");
+    logf("shot %d: ended after %llu ms (frame %d): first ball hit: slot %d at frame %d; cushion after contact: %d; cue ball cushions: %d; slots down:%s",
+         g_shots, static_cast<unsigned long long>(now - g_shotStart), s.frame, f.firstHit, f.contactFrame, f.railAfter, f.cushions[0],
+         n ? down : " none");
     logBalls("after the shot", s);
 }
 
@@ -1091,25 +1199,24 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
     char down[64] = "";
     int n = 0;
     for (int i = 0; i < r.nPocketed; i++) n += sprintf_s(down + n, sizeof(down) - n, "%s%d", i ? ", " : "", r.pocketed[i]);
-    char why[200] = "";
+    char why[160] = "";
     n = 0;
-    if (r.scratch) n += sprintf_s(why + n, sizeof(why) - n, "cue ball pocketed; ");
-    if (r.noHit) n += sprintf_s(why + n, sizeof(why) - n, "no ball hit; ");
+    if (r.scratch) n += sprintf_s(why + n, sizeof(why) - n, "cue ball down, ");
+    if (r.noHit) n += sprintf_s(why + n, sizeof(why) - n, "no ball hit, ");
     if (r.wrongBall) {
-        if (r.firstRole) n += sprintf_s(why + n, sizeof(why) - n, "hit the %d first, the %d was on; ", r.firstRole, r.lowest);
-        else n += sprintf_s(why + n, sizeof(why) - n, "hit a ball that is not in the game first, the %d was on; ", r.lowest);
+        if (r.firstRole) n += sprintf_s(why + n, sizeof(why) - n, "hit the %d first (the %d was on), ", r.firstRole, r.lowest);
+        else n += sprintf_s(why + n, sizeof(why) - n, "hit a ball that is not in the game, ");
     }
-    if (r.noRail) n += sprintf_s(why + n, sizeof(why) - n, "no ball reached a cushion after the hit; ");
+    if (r.noRail) n += sprintf_s(why + n, sizeof(why) - n, "no cushion after the hit, ");
     if (n >= 2) why[n - 2] = '\0';
     logf("ruling %d (shot %d): %s | on: %d | first hit: %d | down: %s | scratch %d, no hit %d, wrong ball %d, no cushion %d | 9 down %d | next on: %d",
          g_ruled, g_shots, r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL, keeps the table" : "LEGAL, turn passes", r.lowest,
          r.firstRole, r.nPocketed ? down : "none", r.scratch, r.noHit, r.wrongBall, r.noRail, r.nineDown, r.nextLowest);
 
-    char body[400];
+    char body[300];
     if (r.win) {
         g_phase = kOver9;
-        sprintf_s(body, "The 9 is down on a legal shot: the shooter wins the rack. The game's own 8-ball goes on underneath; leave the table to end it.");
-        hint("9-BALL: RACK WON", body, 10.0f);
+        hint("9-BALL", "The 9 is down on a legal shot: rack won.", 6.0f);
         logf("game: 9-ball rack won at shot %d; NineBall only watches from here", g_shots);
         return;
     }
@@ -1129,103 +1236,174 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
             logf("respot: no free place on the long string for the 9: it stays down");
         }
     }
-    if (r.foul) {
-        sprintf_s(body, "%s. Ball in hand for the incoming player.%s%s", why, r.respotNine ? " The 9 is back on its spot." : "",
-                  r.nextLowest ? "" : " No ball left.");
-        if (r.nextLowest) sprintf_s(body + strlen(body), sizeof(body) - strlen(body), " On next: the %d.", r.nextLowest);
-        hint("9-BALL: FOUL", body, 8.0f);
-    } else if (r.keepsTurn) {
-        sprintf_s(body, "Down: %s. The shooter keeps the table. On next: the %d.", down, r.nextLowest);
-        hint("9-BALL: LEGAL SHOT", body, 6.0f);
-    } else {
-        sprintf_s(body, "Nothing down. The turn passes. On: the %d.", r.nextLowest);
-        hint("9-BALL: LEGAL SHOT", body, 6.0f);
-    }
+    if (r.foul) sprintf_s(body, "Foul: %s. Ball in hand.%s On: %d.", why, r.respotNine ? " 9 re-spotted." : "", r.nextLowest);
+    else if (r.keepsTurn) sprintf_s(body, "Legal, %s down: shoot again. On: %d.", down, r.nextLowest);
+    else sprintf_s(body, "Legal, nothing down: turn passes. On: %d.", r.nextLowest);
+    hint("9-BALL", body, 4.0f);
 }
 
 void shotEnded(const Snap& s, ULONGLONG now) {
+    if (!g_shotMoved) {
+        logf("shot %d: the frame counter restarted but no ball moved in 3 s: not a shot", g_shots);
+        g_shots--;
+        return;
+    }
     bool watchOnly = g_phase != kPlay9;
-    if (watchOnly && !g_log8) return;
-    nb::ShotFacts f;
-    if (!readFacts(f)) {
-        logf("shot %d: the game's record of the shot could not be read", g_shots);
-        if (!watchOnly) standDown("the shot record could not be read");
-        return;
+    if (!watchOnly || g_log8) {
+        nb::ShotFacts f;
+        if (!readFacts(f)) {
+            logf("shot %d: the game's record of the shot could not be read", g_shots);
+            if (!watchOnly) standDown("the shot record could not be read");
+        } else {
+            describeShot(f, s, now);
+            if (!watchOnly) nineBallRuling(f, s);
+        }
     }
-    describeShot(f, s, now);
-    if (watchOnly) return;
-    if (!g_hitSeen) {
-        logf("ruling: shot %d had ball movement but no hit was seen: not ruled", g_shots);
-        return;
-    }
-    nineBallRuling(f, s);
+    research::event("shot_end", facts(s));
 }
 
 // ---- each script tick ------------------------------------------------------------------------------
-void promptTick(const Snap& s, ULONGLONG now) {
-    if (breakTaken(s)) {
-        choose(8, "the break was taken before a choice was made", now);
+void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now);
+
+// Before the break: the choice, and keeping the chosen rack in place.
+void preTick(const Snap& s, ULONGLONG now) {
+    if (g_inShot) {
+        if (!g_shotMoved) return;
+        // The break is on its way: the choice is over.
+        g_phase = g_nine ? kPlay9 : kWatch8;
+        logf("game: the break has been taken: this game is %d-ball", g_nine ? 9 : 8);
+        stopChoosing("the break");
+        g_verify = false;
         return;
     }
-    Pad p = readPad();
-    bool left = p.left, right = p.right, conf = confirmHeld(p), k8 = keyHeld(g_key8), k9 = keyHeld(g_key9);
-    bool pl = left && !g_wasLeft, pr = right && !g_wasRight, pc = conf && !g_wasConfirm, p8 = k8 && !g_wasKey8, p9 = k9 && !g_wasKey9;
-    g_wasLeft = left; g_wasRight = right; g_wasConfirm = conf; g_wasKey8 = k8; g_wasKey9 = k9;
-    if (p8) { choose(8, "key", now); return; }
-    if (p9) { choose(9, "key", now); return; }
-    if (pc) { choose(g_sel, "confirm button", now); return; }
-    int sel = pl && !pr ? 8 : pr && !pl ? 9 : g_sel;
-    if (pl || pr) g_deadline = now + g_promptMs;  // a press gives the full time again
-    if (sel != g_sel) {
-        g_sel = sel;
-        logf("prompt: %d-ball selected (D-pad %s), waiting for %s", sel, sel == 8 ? "left" : "right", kConfirmLabels[g_confirm]);
-        char body[120];
-        sprintf_s(body, "%d-ball selected. Press %s to confirm.", sel, kConfirmLabels[g_confirm]);
-        hint("POOL", body, 4.0f);
+    if (g_verify) {
+        verifyRack(s);
+        return;
     }
-    if (now >= g_deadline) choose(8, "nothing was confirmed in time", now);
+    // The game placed the balls again (it does while it sets a game up).
+    if (g_nine) {
+        if (planMismatches(s, false) > 0) {
+            if (g_reracks < 3) {
+                g_reracks++;
+                logf("rack: the game moved the balls before the break (time %d): setting the 9-ball rack again", g_reracks);
+                logBalls("as the game put them", s);
+                if (applyPlan(s, false)) g_verify = true;
+            } else {
+                g_nine = false;
+                standDown("the game keeps moving the balls back");
+            }
+            return;
+        }
+    } else if (!sameObjectBalls(s, g_baseline) && allOn(s)) {
+        logf("game: the game placed the balls again before any shot; taking that as its layout");
+        logBalls("placed again", s);
+        g_baseline = s;
+    }
+    if (g_pending9) {
+        if (now < g_pendingNext) return;
+        g_pendingNext = now + 500;
+        if (rackNine(s, now)) {
+            g_pending9 = false;
+        } else if (g_phase == kPre && now >= g_pendingUntil) {
+            g_pending9 = false;
+            logf("rack: the table was not ready for 15 s: 8-ball");
+            hint("POOL", "8-ball (the 9-ball rack could not be set)", 3.0f);
+        }
+        return;
+    }
+    if (!g_mayChoose) return;
+    bool k8 = keyHeld(g_key8), k9 = keyHeld(g_key9);
+    bool p8 = k8 && !g_wasKey8, p9 = k9 && !g_wasKey9;
+    g_wasKey8 = k8;
+    g_wasKey9 = k9;
+    int want = 0;
+    const char* how = "key";
+    if (p8) want = 8;
+    if (p9) want = 9;
+    if (g_menuOpen) {
+        if (want) menuClose("a key chose");
+        else if ((want = menuTick(now)) != 0) how = "menu";
+    } else if (g_dpadOn) {
+        Pad p = readPad();
+        bool pl = p.left && !g_wasLeft, pr = p.right && !g_wasRight;
+        g_wasLeft = p.left;
+        g_wasRight = p.right;
+        if (!want && pl != pr) {
+            want = pr ? 9 : 8;
+            how = pr ? "D-pad right" : "D-pad left";
+        }
+    }
+    if (want) wantGame(want, how, s, now);
 }
 
-void wait9Tick(const Snap& s, ULONGLONG now) {
-    if (breakTaken(s)) {
-        logf("rack: the break was taken before the 9-ball rack could be set");
-        hint("9-BALL", "The break was already taken: this game stays 8-ball.", 6.0f);
-        standDown("too late to rack");
+// Following a simulation from now on.
+void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
+    g_sim = sim;
+    g_baseline = s;
+    g_shots = 0;
+    g_sawShot = false;
+    g_leftRack = false;
+    g_ruled = 0;
+    g_reracks = 0;
+    g_reparks = 0;
+    g_verify = false;
+    g_readFails = 0;
+    g_nine = false;
+    g_pending9 = false;
+    g_mayChoose = false;
+    g_dpadOn = false;
+    resetShotTracking();
+    g_roles.swap89 = g_swap89;
+    if (!fresh) {
+        g_phase = kWatch8;
+        logf("game: sim %d is already under way (not in the opening rack): left as it is, 8-ball", sim.id);
         return;
     }
-    float diff = -9.0f;
-    bool ready = allOn(s) && s.table && !g_inShot && !s.hit;
-    if (ready) {
-        diff = pocketCheck(g_sim, s);
-        ready = diff >= 0.0f && diff < 0.003f;
+    g_phase = kPre;
+    if (g_mode == kAlways8) {
+        g_phase = kWatch8;
+        logf("choice: 8-ball (mode = 8 in NineBall.ini)");
+    } else if (g_mode == kAlways9) {
+        logf("choice: 9-ball (mode = 9 in NineBall.ini)");
+        g_pending9 = true;
+        g_pendingUntil = now + 15000;
+    } else {
+        g_mayChoose = true;
+        g_wasKey8 = keyHeld(g_key8);
+        g_wasKey9 = keyHeld(g_key9);
+        if (g_picker == kPickMenu && menuOpen(now)) return;
+        g_dpadOn = true;
+        g_nextOpen = 0;
+        Pad p = readPad();
+        g_wasLeft = p.left;
+        g_wasRight = p.right;
+        logf("choice: 8-ball unless D-pad right (or the 9 key) before the break");
+        hint("8-BALL", "D-pad right: 9-ball.", 2.5f);
     }
-    if (ready) {
-        logf("rack: the table from natives and from memory agree to %.4f m; setting the 9-ball rack", diff);
-        rackNine(s, now);
-        return;
-    }
-    if (now >= g_deadline) {
-        logf("rack: not ready after 15 s (balls with objects %d, on the table %d, table object %d, pocket check %.4f)", s.objs, s.onCount,
-             s.table, diff);
-        hint("9-BALL", "Could not set up the rack: playing 8-ball. See vise.log.", 6.0f);
-        standDown("the game was never ready for the rack");
-    }
+}
+
+void leave(const char* why, const Snap* last) {
+    logf("game: sim %d left (%s); it was in '%s' with %d shot(s) seen, %d ruled", g_sim.id, why, kPhaseNames[g_phase], g_shots, g_ruled);
+    if (g_restValid) logBalls("at the last reading", g_rest);
+    research::gameEnded(last ? facts(*last) : g_restValid ? facts(g_rest) : "no last reading");
+    stopChoosing("the game ended");
+    g_phase = kIdle;
+    g_sim = SimRef{};
+    g_nine = false;
+    resetShotTracking();
 }
 
 // The game racked again on the same simulation (a rematch): start over with the choice.
 bool newRack(const Snap& s, ULONGLONG now) {
     if (!g_sawShot || !g_leftRack || g_inShot || !isDefaultRack(s)) return false;
     logf("game: sim %d is back in the opening 8-ball rack after %d shot(s): a new game", g_sim.id, g_shots);
-    hidClose();
+    research::event("new_rack", facts(s));
+    stopChoosing("a new rack");
     follow(g_sim, s, true, now);
     return true;
 }
 
 void play9Tick(const Snap& s, ShotEvent ev, ULONGLONG now) {
-    if (g_verify) {
-        verifyRack(s);
-        return;
-    }
     if (ev == kEnded) {
         shotEnded(s, now);
         return;
@@ -1236,17 +1414,11 @@ void play9Tick(const Snap& s, ShotEvent ev, ULONGLONG now) {
     bool back = false;
     for (int slot = 10; slot < nb::kBalls; slot++) back = back || s.b[slot].on;
     if (!back) return;
-    if (g_shots == 0 && g_reracks < 3) {
-        g_reracks++;
-        logf("rack: the game put the balls back before the break (time %d): setting the 9-ball rack again", g_reracks);
-        logBalls("as the game put them", s);
-        if (applyRack(s, true)) g_verify = true;
-        else standDown("the game did not take the 9-ball rack again");
-    } else if (g_shots > 0 && g_reparks < 5) {
+    if (g_reparks < 5) {
         g_reparks++;
-        logf("rack: a ball of 10-15 is back on the table in mid-game (time %d): taking it out again", g_reparks);
+        logf("rack: a ball of 10-15 is back on the table (time %d): taking it out again", g_reparks);
         logBalls("as the game put them", s);
-        if (!applyRack(s, false)) standDown("the game did not take the balls out again");
+        if (!applyPlan(s, true)) standDown("the game did not take the balls out again");
     } else {
         standDown("the game keeps putting the balls 10-15 back");
     }
@@ -1257,7 +1429,7 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
     for (int i = 0; i < n; i++)
         if (sims[i].id == g_sim.id) mine = &sims[i];
     if (!mine) {
-        leave("the game ended its pool simulation");
+        leave("the game ended its pool simulation", nullptr);
         return;
     }
     g_sim = *mine;
@@ -1265,7 +1437,7 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
     if (!readSnap(g_sim, s)) {
         if (++g_readFails >= 10) {
             logf("memory: the state of sim %d could not be read 10 times in a row", g_sim.id);
-            leave("unreadable");
+            leave("unreadable", nullptr);
         }
         return;
     }
@@ -1273,8 +1445,10 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
     ShotEvent ev = trackShot(s, now);
     if (!g_leftRack && !isDefaultRack(s)) g_leftRack = true;
     switch (g_phase) {
-        case kPrompt: promptTick(s, now); break;
-        case kWait9: wait9Tick(s, now); break;
+        case kPre:
+            if (ev == kEnded) shotEnded(s, now);  // a hit that moved nothing
+            else preTick(s, now);
+            break;
         case kPlay9: play9Tick(s, ev, now); break;
         case kOver9:
         case kWatch8:
@@ -1292,9 +1466,10 @@ void idleTick(const SimRef* sims, int n, ULONGLONG now) {
     g_scanned = true;
     if (n == 0) {
         g_farLoggedId = -1;
-        if (g_logThreads && now >= g_nextThreads) {
+        if (now >= g_nextThreads) {
             g_nextThreads = now + 5000;
-            listThreads(g_threadsBefore);
+            if (g_logThreads) listThreads(g_threadsBefore);
+            research::idle();
         }
         return;
     }
@@ -1333,15 +1508,11 @@ void idleTick(const SimRef* sims, int n, ULONGLONG now) {
          best->id, n, bestSnap.origin[0], bestSnap.origin[1], bestSnap.origin[2], bestDist, bestSnap.objs, bestSnap.onCount,
          opening ? "the game's opening 8-ball rack" : allOn(bestSnap) ? "all balls up but NOT in the game's opening rack" : "balls already down",
          bestSnap.aiming, bestSnap.cue, bestSnap.frame, first ? "; it was there when NineBall first looked" : "");
-    logBalls("when found", bestSnap);
+    if (g_verbose) logBalls("when found", bestSnap);
     if (g_logThreads) logNewThreads();
-    float w[3];
-    bool nat = nativePocket(best->id, 0, w);
-    float mx, my;
-    toWorld(bestSnap, nb::kPocket[0].x, nb::kPocket[0].y, mx, my);
-    logf("game: pocket 0 by native: %s (%.3f,%.3f,%.3f); from memory: (%.3f,%.3f)", nat ? "ok" : "no answer", nat ? w[0] : 0.0f,
-         nat ? w[1] : 0.0f, nat ? w[2] : 0.0f, mx, my);
-    follow(*best, bestSnap, fresh, now);
+    // The research files first: reading the script heap takes a moment, and the choice list is on a timer.
+    research::gameFound(best->id, best->ptr, facts(bestSnap));
+    follow(*best, bestSnap, fresh, GetTickCount64());
 }
 
 // Without the memory layer: say when a pool game starts and ends (found through a native), nothing more.
@@ -1364,7 +1535,7 @@ void nativeOnlyTick() {
              id, w[0], w[1], w[2]);
         if (!g_probeTold && g_mode != kAlways8) {
             g_probeTold = true;
-            hint("NINEBALL", "9-ball is not available with this game build: playing 8-ball. See vise.log.", 6.0f);
+            hint("POOL", "9-ball is not available with this game build.", 4.0f);
         }
         return;
     }
@@ -1389,7 +1560,7 @@ void VISE_CALL onTick(void*, double) {
             told = now;
             logf("memory: the game's list of pool simulations could not be read");
         }
-        if (g_phase != kIdle && ++g_readFails >= 10) leave("the list of simulations is unreadable");
+        if (g_phase != kIdle && ++g_readFails >= 10) leave("the list of simulations is unreadable", nullptr);
         return;
     }
     if (g_phase == kIdle) idleTick(sims, n, now);
@@ -1407,12 +1578,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&onTick), &g_module);
     loadSettings();
+    research::g_on = g_researchWanted;
+    research::g_full = g_researchFull;
     if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, prompt %d s, confirm %s, keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d",
-         kVersion, g_mode == kAsk ? "ask" : g_mode == kAlways8 ? "8" : "9", g_promptMs / 1000, kConfirmNames[g_confirm], g_key8, g_key9,
-         g_tableDist, g_randomRack, g_swap89, g_hud);
+    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d, research %d",
+         kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
+         g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud, g_researchWanted);
     return VISE_OK;
 }
 
@@ -1420,7 +1593,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     if (g_host.get() != host) return;
     (void)g_host.unregister_tick(g_tick);
     hidClose();
-    logf("unloaded");
+    research::close();
+    // Natives cannot be called from here, so a list that is open at this very moment stays until
+    // the game closes it. It is open for a few seconds at the start of a pool game only.
+    logf("unloaded%s", g_menuOpen ? " (the choice list was open)" : "");
     g_host = vise::Host(nullptr);
     g_inv = vise::game::NativeInvoker();
 }
