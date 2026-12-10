@@ -264,7 +264,7 @@ One 9-ball game of 15 shots against the computer, then the game ended its simula
   would mean an ImGui frame every rendered frame, and whether its DX12 hook draws at all under LarpCity
   (which `vise-menu` reaches through D3D11) is not known. Not used.
 
-## The trap (1.4.0, `trap = 1`; not run in the game yet)
+## The trap (1.4.0, `trap = 1`; run once in the game, see below)
 
 - Hardware execute breakpoints on the handlers (image RVAs) `0x3E891B0` `_HIT_POOL_CUE_BALL`, `0x4464590`
   `STAT_POOL_GAME_ENDED`, `0x3E84D40` `GET_BALL_FIRST_CONTACT_EVENT`, `0x3E86940`
@@ -290,10 +290,75 @@ One 9-ball game of 15 shots against the computer, then the game ended its simula
   the stack's top return address only and the stack copy has the rest), and whether the interpreter
   calls natives with the run state still in rbp.
 
+## What the trap showed (1.4.0 in the game, `trap-20261209-230056`) and the decode (1.5.0, offline)
+
+- The trap worked: the game's threads keep their debug registers and the interpreter calls natives with
+  its run state in rbp. 16 `HIT_POOL_CUE_BALL` hits in a 12-shot game: one per shot from the pool script
+  plus the plugin's 4 own replays. Opponent shots came with strike offset (0, -0.1).
+- **1.4.0 dedup bug:** every native call of every script returns to the same place
+  (`game+0x3DE7511`, after `call r15` in the interpreter's native-call handler), and the key
+  `(return address << 2) | slot | 1` made slots 0/1 and 2/3 share keys. So all script callers of a
+  native collapsed into one, and `STAT_POOL_GAME_ENDED`'s caller was never written. 1.5.0 keys on the
+  script's ip: `(ip << 3) | slot << 1 | 1`.
+- **The pool rules are program `0x9EDAAB12`** (it ran inside the thread of program `0xDA956BAB`; 1.1.0
+  saw it in the script store but did not dump it). Its `MISC::_HIT_POOL_CUE_BALL` call is at code
+  `+0x17AF69` in a function at `+0x17AF15` (4 argument cells, 2 locals). Argument 0 is an object; the
+  function reads its heading at `self+8+0x114` (fmod 360), a pointer at `+0x260` (then `+0x40`, the sim
+  id) and the ped at `+0x248`. `GET_NUMBER_OF_BALL_CUSHION_HITS` is called at `+0x8E8BB` in a function at
+  `+0x8E850`. First-hit decisions use `MISC::_GET_NUMBER_OF_BALLS_HIT_FIRST_BY_BALL` (handler
+  `0x3E869A0`) and `_GET_BALLS_HIT_FIRST_BY_BALL` (`0x3E84DA0`). The function at `+0x8E904` is a
+  16-way switch returning rack positions.
+
+### Bytecode (all instruction lengths now known; `tools\opcodes.json`)
+
+- An instruction is a u16 opcode, handler = `(opcode * 0x3315) & 0xFFFF`, then operand bytes decoded as
+  `((b ^ key[i]) * 0x6D) & 0xFF`, key `85 94 A7 B6 C1 D0 E3 F2` (`src\bytecode.hpp`).
+- Native call: handler 139 (opcode `0xCD1F`), 6 bytes: u32 handler RVA, u8 argument cells, u8 return
+  cells. The handler gets `rcx` = { u64* args, u64* rets, i32 argc @+0x10, i32 retc @+0x14 }.
+- Function entry: handler 131, 1 byte = argument cells << 4 | local cells.
+- Calls: 133 (u8 program reference, u32 offset; 5 bytes), 134 (u8, u16; 3). Code offsets count from
+  program `+0xE8`. Object calls: 135 (6), 136 (4), 137 (3), 399 (7). Returns: 144, 145 (0), 146 (1).
+- Jumps: 156 and 157 unconditional (4 and 1 byte), 38 conditional ones whose length is their offset's
+  width; target = start of the operand + offset. Switch: 158 (8 bytes: u32 count, u32 table offset into
+  the data at program `+0xF0`; targets relative to the operand start; default falls through).
+- Object fields: 407 load i32 at `obj+8+u16`, 408 load a pointer, 404 load u8, 436 store. An object's
+  first 8 bytes are its type; its size is the u16 at type `+0x70`.
+- Others: 140 (4), 141 (5), 142 (2), 127 (5), 400 (6), 130 (1), 370 (1), 378 (2), 459 (7: a store into
+  another program's statics through program `+0x158`), 467 (0), 468 (1), 505 (16, a tail call; its
+  second 8 bytes decode with the key at `0x146178EF0`).
+- Interpreter run state (in rbp): `+0x08` thread, `+0x18` statics of the running instance, `+0x20` their
+  program object, `+0x48` call frame, `+0x70` locals, `+0x90` value-stack top. Call frame (0x38 bytes):
+  `+0` ip (at a native call: the instruction's address), `+8` program, `+0x10` argument cells, `+0x18`
+  locals.
+- Program object: `+0x10` hash, `+0xE8` code, `+0xF0` end of code / start of data, `+0x144` count and
+  `+0x148` table of references (24 bytes each), `+0x158` statics pointer.
+- `MISC::_HIT_POOL_CUE_BALL`'s arguments (8-byte cells): sim (i32), heading (f32), power (f32), strike
+  offset (two f32 in one cell), ped (two cells). Its handler reads them at `+0x3E891F3`, after its argc
+  check, and only stores them in the sim.
+- `tools\nbnatives.py` names native handlers by the hash each handler stores on its error path
+  (`48 B9 <hash> 48 89 08`), mapped to its function through `.pdata`: 6851 named, `tools\natives.json`.
+  `tools\nbresearch.py window <caller file>` decodes a trap window with natives named.
+
+### The intercept (1.5.0, `ai_intercept = 1`; not run in the game yet)
+
+At `MISC::_HIT_POOL_CUE_BALL`'s first instruction the exception handler acts only if all of these
+hold: not the plugin's own call (its thread id is set around the call); a run state in a register; its
+program's hash is `0x9EDAAB12`; the 10 bytes at the script's ip decode as a native call of handler
+`0x3E891B0` with 6 arguments and no return; the context says argc 6, retc 0; the arguments sit at the top
+of that script's value stack; the plugin has a plan for this sim (published by the tick with a sequence
+counter when the balls rest and no cue of the player's was active since the last shot); the sim's id
+still matches; the player's cue byte (`+0xBD0DE`) is 0; every ball is within 3 mm of where the plan was
+made and no ball came or went; and the call's own heading does not reach the lowest ball first. Then it
+writes heading and power into argument cells 1 and 2 and zeroes cell 3 (strike offset). Its code checks
+(five, `trap.hpp kIcSigs`) are made before arming; any mismatch and the 1.4 replay alone is used.
+
 ## Not known
 
-- Which program is the pool game, where its variables are, and what they mean (see above: not found;
-  `trap = 1` is the next attempt).
+- Where the pool script (`0x9EDAAB12`) keeps turn, groups, fouls, "off the table" and the end of the
+  game. The program's bytecode was not dumped yet; `trap = 1` (or `rules = 1`) in 1.5.0 dumps it and
+  snapshots its state at every event, which should settle it in one session.
+- Whether the run state's `+0x90` points at the last pushed cell or just past it (the intercept accepts
+  both); whether the ped argument tells the player's shots from the computer's.
 - Which `vise.gameui` notice kind the game draws at the bottom centre.
 - Whether the bytecode of a program is one block starting at `+0xE8`, and how long it is: the
   dump takes everything up to the end of the memory region (at most 4 MB).

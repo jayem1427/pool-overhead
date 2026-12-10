@@ -5,10 +5,26 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.4.0).** 1.3.0 was played once (log and recording): whose shot it was came out right every
-time, and the plugin's take-over of the computer's shot worked (four shots were played with its heading
-and power). But on five of the computer's turns it found no clear line to the lowest ball and let the
-computer's 8-ball shot stand, and the `bottom` line was not readable. 1.4.0:
+**Status (1.5.0).** The 1.4.0 trap ran in one game: the pool script's `MISC::_HIT_POOL_CUE_BALL` call
+was found in program `0x9EDAAB12` (bytecode offset `0x17AF69`, one call per shot), and the bytecode
+around it now decodes cleanly (`tools\opcodes.json` has every instruction's length, `tools\natives.json`
+names 6851 native handlers). 1.5.0:
+
+- **The computer's shot is replaced before any ball moves** (`ai_intercept = 1`, default on with
+  `ai_nine`). While the balls rest on the computer's turn the plugin works out its shot at the lowest
+  ball; when the pool script calls `MISC::_HIT_POOL_CUE_BALL` for the computer, a hardware breakpoint
+  on the native stops the call, and if the computer's own line would not reach the lowest ball first,
+  the plugin writes its heading and power into the call's arguments (and a strike offset of 0). Every
+  check must hold or the call is left alone and the 1.4 replay is still there. Not seen in the game yet.
+- **The rules takeover (`[rules] rules = 1`) is not in 1.5.0.** The pool script's variables for turn,
+  groups, fouls, "off the table" and the end of the game could not be mapped offline: the pool
+  program's bytecode was never dumped (1.1.0 dumped the other four pool programs). `rules = 1` writes
+  nothing; it turns on what maps them in one session: the trap now dumps the pool program whole and
+  snapshots the script's state at every shot, ruling and turn (`watch.txt`).
+- **Trap fixes:** callers are told apart by their bytecode position (1.4.0 merged them, and never wrote
+  `STAT_POOL_GAME_ENDED`'s caller); each `HIT` and `STAT` call is logged with its arguments.
+
+1.4.0:
 
 - **The opponent always plays at the lowest ball.** Its own shot stands only if it already hits the lowest
   ball first. Otherwise the plugin plays, best first: a pot, a straight hit (full or partial), a kick off
@@ -81,7 +97,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
 3. Copy `scripts\nineball_hud.luau` into VISE's `scripts\` folder (beside `plugins\`; VISE loads the
    scripts there by itself). It shows the shot calls on screen; without it, use `hud_style = hint`.
-4. Start the game. `vise.log` shows `NineBall: 1.4.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
+4. Start the game. `vise.log` shows `NineBall: 1.5.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
    and `nineball_hud: NineBall's mailbox found at ...` once both are in.
 
 ## Settings (`NineBall.ini`)
@@ -101,7 +117,9 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
 | `nineball` | `enforce` | `1` | After a legal 9-ball shot, put the cue ball back where it stopped if the game moved it (below) |
 | `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball (above) |
+| `nineball` | `ai_intercept` | `1` | With `ai_nine`: replace the computer's shot inside the game's own call, before any ball moves (above); `0` = the 1.4 replay only |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
+| `rules` | `rules` | `0` | The rules takeover: not in 1.5.0; `1` only turns on the trap's program dump and state watch |
 | `research` | `research` | `0` | `1` = research mode (below): a few `probe` lines per shot |
 | `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
 | `research` | `probe_cells` | `0x4415F0,...` | Offsets into the script region whose words the probe lines show |
@@ -144,8 +162,9 @@ What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`)
   it every tick. Which notice kind appears at the bottom of the screen, above the game's own "Take your
   shot" line, is not known: try `hud_kind = cycle` for one game and keep the kind that sits right.
   `hud_style = bottom` (1.3) was not readable in the game.
-- **`ai_nine`** acts one tick after the computer's hit (the game's script hits, the simulation moves the
-  ball, then the plugin sees it). Its aim does not use spin or position play. Kicks assume the cue ball
+- **`ai_nine`** acts inside the game's own call with `ai_intercept` (1.5.0); when that leaves the call
+  alone (the table moved since the plan, a check failed) it acts one tick after the computer's hit (the
+  game's script hits, the simulation moves the ball, then the plugin sees it). Its aim does not use spin or position play. Kicks assume the cue ball
   leaves a cushion at the angle it came in (no spin, no loss), with cushion lines measured from the
   1.3.0 shot records; the power is a guess from the path length. A partial hit or a kick that reaches
   the right ball can still be a 9-ball foul (no cushion after the contact).
@@ -158,10 +177,13 @@ What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`)
 - **Game build 1.0.2.1 only.** On any other build the plugin says so in `vise.log`, leaves the game
   alone and plays 8-ball.
 
-It never writes to the game's memory. It reads it (after checking the build), changes ball positions
-only through the game's own `MISC::_SET_POOL_BALL_POSITION`, and plays the computer's replaced shots
-through the game's own `MISC::_HIT_POOL_CUE_BALL`. The call mailbox is a page the plugin allocates for
-itself. With `trap = 1` (off by default) it sets the CPU's debug registers of the game's threads.
+It reads the game's memory (after checking the build), changes ball positions only through the game's
+own `MISC::_SET_POOL_BALL_POSITION`, and plays the computer's replaced shots through the game's own
+`MISC::_HIT_POOL_CUE_BALL`. The one write to the game's memory is `ai_intercept`'s: the heading, power
+and strike offset arguments of one `MISC::_HIT_POOL_CUE_BALL` call of the pool script, on the script's
+value stack, before the native reads them. No code is patched, on disk or in memory. The call mailbox is
+a page the plugin allocates for itself. With `trap = 1` or `ai_intercept = 1` it sets the CPU's debug
+registers of the game's threads while a game is followed.
 [docs/game-notes.md](docs/game-notes.md) has the details.
 
 ## Research mode
@@ -195,6 +217,18 @@ around the position, the script thread object). The breakpoints come off when th
 (`trap: off (...)` with the hit counts) and when the plugin unloads; threads whose debug registers are
 already in use are left alone; the plugin stays loaded until the game exits once the trap was armed. Its
 own replaced shots show up as a caller in `vise_core.dll` (VISE's native call).
+
+1.5.0 adds, with `trap = 1` (or `rules = 1`):
+
+- `trap: HIT_POOL_CUE_BALL from 0x9EDAAB12 code+0x17AF69: sim .., heading .., power .., offset (..), ped ..`
+  for every call, and the same for `STAT_POOL_GAME_ENDED`;
+- `prog_9EDAAB12_code.bin`, `_data.bin`, `_obj.bin`, `_info.txt`: the pool program whole, once
+  (`python -I tools\nbresearch.py funcs|natives|disasm <prog_..._code.bin>`);
+- the state watch: the object the calling script function works on, the heap objects it points to and
+  the run state's statics, snapshotted at each shot start, ruling, shot end, cue on/off, cue ball moved,
+  `STAT_POOL_GAME_ENDED` and game end; `watch.txt` lists the 4-byte cells that changed
+  (`block N +0xOFF: old -> new`), `block_NN_first.bin` / `_end.bin` hold the whole blocks;
+  one `trap: watch N (event): M cell(s) changed` line per event in `vise.log`.
 
 `dumps = 1` brings back the 1.1.0 files in `nineball-research\game-<date>-<time>\` (20 to 60 MB a
 game, the game stops for a moment at each snapshot): `index.txt`, the script threads and programs,

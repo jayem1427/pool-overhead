@@ -21,7 +21,10 @@
 //     which shows them as the game's own notices (hud_style = luau).
 //   * Research mode (ini, off by default; src\research.hpp): writes what the pool script is and
 //     what it keeps in memory to files, read-only, so a later version can take the rules over.
-//     trap = 1 (src\trap.hpp): hardware breakpoints on four pool natives note who calls them.
+//     trap = 1 (src\trap.hpp): hardware breakpoints on four pool natives note who calls them, dump the
+//     pool program's bytecode and watch its state at the plugin's events.
+//   * ai_intercept (1.5.0; src\trap.hpp, src\intercept.hpp): the computer's shot is replaced inside the
+//     game's own MISC::_HIT_POOL_CUE_BALL call, before any ball moves; the 1.4 replay is the fallback.
 //
 // Everything it sees and decides goes to vise.log with "NineBall:" in front.
 // Settings: NineBall.ini beside the .asi. The game facts this is built on: docs\game-notes.md.
@@ -48,6 +51,8 @@
 
 #include "rules.hpp"
 #include "aim.hpp"
+#include "bytecode.hpp"
+#include "intercept.hpp"
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
@@ -59,7 +64,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.4.0";
+constexpr char kVersion[] = "1.5.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -96,6 +101,8 @@ HudStyle g_hudStyle = kHudLuau;
 std::wstring g_hudKindW = L"tip";
 bool g_trapWanted;  // [research] trap = 1: hardware breakpoints on four pool natives (src\trap.hpp)
 bool g_aiNine = true;  // aim the computer's shots at the lowest ball (see aiTakeOver)
+bool g_aiIntercept = true;  // ... from inside the game's own call, before any ball moves (src\trap.hpp intercept)
+bool g_rulesWanted;  // [rules] rules = 1: 1.5.0 only watches the pool script's state for the takeover (see README)
 float g_hudSeconds = 3.5f;
 bool g_enforce = true;  // put the cue ball back where it stopped after a legal shot (see enforceCue)
 
@@ -180,6 +187,8 @@ void loadSettings() {
     g_hudSeconds = std::clamp(iniFloat(ini, L"nineball", L"hud_seconds", 3.5f), 1.5f, 8.0f);
     g_enforce = iniInt(ini, L"nineball", L"enforce", 1) != 0;
     g_aiNine = iniInt(ini, L"nineball", L"ai_nine", 1) != 0;
+    g_aiIntercept = iniInt(ini, L"nineball", L"ai_intercept", 1) != 0;
+    g_rulesWanted = iniInt(ini, L"rules", L"rules", 0) != 0;
     g_restMs = std::clamp(iniInt(ini, L"nineball", L"rest_ms", 800), 300, 5000);
     g_log8 = iniInt(ini, L"debug", L"log_8ball_shots", 1) != 0;
     g_logThreads = iniInt(ini, L"debug", L"log_script_threads", 1) != 0;
@@ -1258,6 +1267,15 @@ bool g_aiOff;                       // ai_nine stood down for this game
 int g_aiTaken, g_aiLeft, g_aiFails;
 bool g_aiCheck;                     // check on the next tick that our shot is the one being played
 nb::ShotChoice g_aiPlan;
+nb::InterceptPlan g_icPlan;         // ai_intercept: the plan last handed to the trap
+bool g_icReplaced;                  // the trap replaced the computer's shot; the next shot start is ours
+trap::IcRecord g_icLast;
+
+void icWithdraw() {
+    if (!g_icPlan.valid) return;
+    g_icPlan = nb::InterceptPlan{};
+    trap::icWithdraw();
+}
 
 // 9-ball
 nb::Roles g_roles;
@@ -1539,13 +1557,16 @@ ShotEvent trackShot(const Snap& s, ULONGLONG now) {
             if (g_prevValid) {
                 if (s.aiming != g_prev.aiming || s.cue != g_prev.cue) {
                     logf("turn: aiming %d->%d, cue %d->%d (frame %d)", g_prev.aiming, s.aiming, g_prev.cue, s.cue, s.frame);
-                    research::event(s.aiming != g_prev.aiming ? (s.aiming ? "aiming_on" : "aiming_off") : (s.cue ? "cue_on" : "cue_off"), facts(s));
+                    const char* what = s.aiming != g_prev.aiming ? (s.aiming ? "aiming_on" : "aiming_off") : (s.cue ? "cue_on" : "cue_off");
+                    research::event(what, facts(s));
+                    trap::watchEvent(what, facts(s));
                 }
                 if (cueJump && now - g_lastCueLog > 1500) {
                     g_lastCueLog = now;
                     logf("cue ball: put at (%+.3f,%+.3f) %s by the game with no shot in progress (was (%+.3f,%+.3f) %s)", s.b[0].x, s.b[0].y,
                          s.b[0].on ? "on" : "off", g_prev.b[0].x, g_prev.b[0].y, g_prev.b[0].on ? "on" : "off");
                     research::event("cue_ball_moved", facts(s));
+                    trap::watchEvent("cue_ball_moved", facts(s));
                 } else if (moved && !cueJump && now - g_lastDriftLog > 3000) {
                     g_lastDriftLog = now;
                     logf("balls: something moved with no hit seen (frame %d)", s.frame);
@@ -1570,6 +1591,7 @@ ShotEvent trackShot(const Snap& s, ULONGLONG now) {
         logf("shot %d: hit (frame counter %d -> %d): power %.3f, heading %.3f, strike offset (%.3f,%.3f); by %s", g_shots, g_prev.frame,
              s.frame, s.power, s.heading, s.spin[0], s.spin[1], g_byPlayer ? "you (your cue was active since the last shot)" : "the opponent (no cue of yours since the last shot)");
         probeAt("shot_start", s);
+        trap::watchEvent(g_byPlayer ? "shot_start_yours" : "shot_start_opponent", facts(s));
         return kStarted;
     }
     if (hit && now - g_shotStart > 500) logf("shot %d: another hit while the balls were still moving (frame %d -> %d)", g_shots, g_prev.frame, s.frame);
@@ -1659,6 +1681,12 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
         logf("enforce: legal shot: the cue ball is to stay at (%+.3f,%+.3f) if the game moves it", g_keep.rest.x, g_keep.rest.y);
     }
     probeAt("ruling", s);
+    {
+        char d[200];
+        sprintf_s(d, "%s by %s; next on %d; %s", r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL keeps" : "LEGAL passes",
+                  g_byPlayer ? "you" : "the opponent", r.nextLowest, facts(s));
+        trap::watchEvent("ruling", d);
+    }
     char body[300];
     if (r.win) {
         g_phase = kOver9;
@@ -1711,6 +1739,7 @@ void shotEnded(const Snap& s, ULONGLONG now) {
         }
     }
     research::event("shot_end", facts(s));
+    trap::watchEvent("shot_end", facts(s));
 }
 
 // ---- each script tick ------------------------------------------------------------------------------
@@ -1800,6 +1829,8 @@ void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
     g_aiOff = false;
     g_aiTaken = g_aiLeft = g_aiFails = 0;
     g_aiCheck = false;
+    g_icReplaced = false;
+    icWithdraw();
     g_cueSeen = true;
     g_byPlayer = true;
     g_youShots = g_oppShots = 0;
@@ -1847,6 +1878,8 @@ void leave(const char* why, const Snap* last) {
          g_sim.id, why, kPhaseNames[g_phase], g_shots, g_youShots, g_oppShots, g_ruled, g_aiTaken, g_aiLeft);
     if (g_restValid) logBalls("at the last reading", g_rest);
     research::gameEnded(last ? facts(*last) : g_restValid ? facts(g_rest) : "no last reading");
+    icWithdraw();
+    g_icReplaced = false;
     trap::gameLeft();
     stopChoosing("the game ended");
     g_phase = kIdle;
@@ -1931,7 +1964,87 @@ bool nativeHit(int sim, float heading, float power) {
     nc.push_f32(power);
     nc.push_u64(vise::game::detail::pack_f32_pair(0.0f, 0.0f));
     nc.push_handle(NativeHandle{});  // no ped: the handler then passes 0 for its ped flag
-    return g_inv.call_raw(N::MISC::_HIT_POOL_CUE_BALL, nc);
+    trap::ownCallBegin();            // the intercept leaves the plugin's own call alone
+    bool ok = g_inv.call_raw(N::MISC::_HIT_POOL_CUE_BALL, nc);
+    trap::ownCallEnd();
+    return ok;
+}
+
+// ---- ai_intercept (1.5.0): the computer's shot replaced inside the game's own call -----------------------
+// While the balls are at rest and it is not the player's turn (no cue of theirs since the last shot), the
+// plugin works out its shot at the lowest ball for the table as it stands and hands it to the trap (a
+// plan). When the pool script then calls MISC::_HIT_POOL_CUE_BALL, the trap's handler checks the call
+// (src\trap.hpp intercept) and, if the computer's own line does not reach the lowest ball first, writes the
+// plan's heading and power into the call's arguments before the native reads them. No ball has moved.
+// The plan is withdrawn as soon as the player's cue is active, a shot starts or the game is left.
+nb::ShotTable shotTable(const Snap& s) {
+    nb::ShotTable t;
+    for (int i = 0; i < nb::kBalls; i++) {
+        t.pos[i] = nb::XY{s.b[i].x, s.b[i].y};
+        t.on[i] = s.b[i].on;
+    }
+    return t;
+}
+
+// Each tick while following a 9-ball game: publish, keep or withdraw the plan.
+void icPlanTick(const Snap& s) {
+    if (!g_aiNine || g_aiOff || !trap::icActive() || g_phase != kPlay9 || g_inShot || g_cueSeen || s.cue || !g_prevValid) {
+        icWithdraw();
+        return;
+    }
+    nb::ShotTable now = shotTable(s);
+    if (!nb::sameTable(now, shotTable(g_prev), 0.0001f)) {  // still moving
+        icWithdraw();
+        return;
+    }
+    if (g_icPlan.valid && g_icPlan.sim == g_sim.id && nb::sameTable(now, g_icPlan.table, 0.0005f)) return;  // planned already
+    int lowest = nb::lowestOn(g_roles, tableState(s));
+    if (lowest == 0) {
+        icWithdraw();
+        return;
+    }
+    int target = g_roles.slotOf(lowest);
+    nb::ShotChoice c = nb::chooseShot(now.pos, now.on, target);
+    if (c.kind == nb::kShotNone) {
+        icWithdraw();
+        return;
+    }
+    nb::InterceptPlan p;
+    p.valid = true;
+    p.sim = g_sim.id;
+    p.target = target;
+    p.lowest = lowest;
+    p.table = now;
+    p.heading = c.heading;
+    p.power = c.power;
+    p.kind = c.kind;
+    g_icPlan = p;
+    g_aiPlan = c;
+    trap::icPublish(p, g_sim.ptr);
+    if (g_verbose)
+        logf("ai: plan for the computer's next shot: %s at the %d, heading %.2f, power %.2f (used only if its own line misses the %d)",
+             nb::shotKindName(c.kind), lowest, c.heading, c.power, lowest);
+}
+
+// The trap's decisions since the last tick, to the log.
+void icDrainLog() {
+    trap::IcRecord recs[trap::kIcRing];
+    int n = trap::icDrain(recs, trap::kIcRing);
+    for (int i = 0; i < n; i++) {
+        const trap::IcRecord& r = recs[i];
+        if (r.verdict == nb::kIcReplace) {
+            g_icReplaced = true;
+            g_icLast = r;
+            logf("ai: the computer's MISC::_HIT_POOL_CUE_BALL (code+0x%llX): its line (heading %.2f, power %.2f, offset (%.3f,%.3f)) reaches slot %d "
+                 "first, the %d is on: replaced in the call by heading %.2f, power %.2f, offset 0 (before any ball moved)",
+                 static_cast<unsigned long long>(r.ip - r.code), r.heading, r.power, r.off[0], r.off[1], r.theirs, r.target, r.newHeading, r.newPower);
+        } else if (r.checked) {
+            logf("ai: MISC::_HIT_POOL_CUE_BALL from the pool script (heading %.2f, power %.2f): left alone: %s%s", r.heading, r.power, r.why,
+                 r.theirs >= 0 ? "" : "");
+        } else {
+            logf("ai: MISC::_HIT_POOL_CUE_BALL: left alone: %s", r.why);
+        }
+    }
 }
 
 void aiTakeOver(const Snap& s) {
@@ -2020,7 +2133,17 @@ void aiVerify(const Snap& s) {
 void play9Tick(const Snap& s, ShotEvent ev, ULONGLONG now) {
     if (ev == kStarted) {
         g_keep = CueKeep{};
-        aiTakeOver(s);
+        icDrainLog();
+        if (g_icReplaced) {
+            g_icReplaced = false;
+            g_aiTaken++;
+            g_aiPlan.heading = g_icLast.newHeading;
+            g_aiPlan.power = g_icLast.newPower;
+            logf("ai: shot %d taken over before it started (in the game's own call): heading %.2f, power %.2f", g_shots, s.heading, s.power);
+            g_aiCheck = true;  // aiVerify: the game must show our heading and power
+            return;
+        }
+        aiTakeOver(s);  // the 1.4 way: the shot replayed one tick after the hit
         return;
     }
     if (g_aiCheck && ev == kNone) aiVerify(s);
@@ -2077,6 +2200,10 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
             else if (!g_inShot) newRack(s, now);
             break;
         case kIdle: break;
+    }
+    if (g_phase != kIdle) {
+        icDrainLog();
+        icPlanTick(s);
     }
     g_prev = s;
     g_prevValid = true;
@@ -2208,16 +2335,22 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     research::g_full = g_researchFull;
     research::g_dumps = g_researchDumps;
     research::g_probeCells = g_probeList;
+    trap::g_resOn = g_trapWanted || g_rulesWanted;  // rules = 1: 1.5.0 watches the pool script's state (see README)
+    trap::g_icWanted = g_aiNine && g_aiIntercept;
     if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, research %d%s%s",
+    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, ai_intercept %d, rules %d, research %d%s%s",
          kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
          g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud,
          g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : g_hudStyle == kHudBottom ? "bottom" : g_hudStyle == kHudLuau ? "luau" : "log",
          g_hudStyle == kHudLuau ? ", kind " : "", g_hudStyle == kHudLuau ? g_hudKind.c_str() : "", g_hudSeconds, g_enforce,
-         g_aiNine, g_researchWanted,
+         g_aiNine, g_aiNine && g_aiIntercept, g_rulesWanted, g_researchWanted,
          g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "", g_trapWanted ? ", trap 1 (hardware breakpoints on 4 pool natives)" : "");
+    if (g_rulesWanted)
+        logf("rules = 1: the rules takeover is not in 1.5.0 (the pool script's turn, group, foul and end-of-game variables are not mapped yet); "
+             "nothing is written to the script; the pool program is dumped and its state watched (nineball-research\\trap-*\\watch.txt) "
+             "so that the next version can map them");
     if (g_hud && g_hudStyle == kHudLuau) mailboxOpen();  // early, so the companion script finds it before the first call
     return VISE_OK;
 }

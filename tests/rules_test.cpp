@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "../src/aim.hpp"
+#include "../src/bytecode.hpp"
+#include "../src/intercept.hpp"
 #include "../src/rules.hpp"
 
 using namespace nb;
@@ -446,6 +448,90 @@ int main() {
         on[1] = false;
         CHECK(chooseShot(balls, on, 1).kind == kShotNone);
         CHECK(std::string(shotKindName(kShotKick)) == "one-cushion kick");
+    }
+
+    // --- the bytecode: the instructions the 1.4.0 trap caught (program 9EDAAB12) ---
+    {
+        // code+0x17AF69: the pool script's MISC::_HIT_POOL_CUE_BALL call, the trap's ip
+        const uint8_t hit[10] = {0x1F, 0xCD, 0xF5, 0xA1, 0x2F, 0x99, 0x9F, 0xD0, 0x7A, 0x08};
+        bc::NativeCall n = bc::nativeAt(hit);
+        CHECK(n.ok && n.rva == 0x03E891B0 && n.args == 6 && n.rets == 0);
+        // code+0x8E8BB: MISC::_GET_NUMBER_OF_BALL_CUSHION_HITS(sim, ball) -> count
+        const uint8_t cush[10] = {0x1F, 0xCD, 0xC5, 0xF9, 0x2F, 0x99, 0x0B, 0xB5, 0xDD, 0x0B};
+        n = bc::nativeAt(cush);
+        CHECK(n.ok && n.rva == 0x03E86940 && n.args == 2 && n.rets == 1);
+        // code+0x17AF84: PLAYER::PLAYER_PED_ID() -> a handle in two cells
+        const uint8_t ped[10] = {0x1F, 0xCD, 0x05, 0x40, 0x37, 0x22, 0xC1, 0x1A, 0xF6, 0xC2};
+        n = bc::nativeAt(ped);
+        CHECK(n.ok && n.rva == 0x04504480 && n.args == 0 && n.rets == 2);
+        // code+0x17AF15: the entry of the function that makes the call: 4 argument cells, 2 locals
+        const uint8_t enter[10] = {0x37, 0xAB, 0x8F, 0x7A, 0x08, 0x7A, 0x08, 0xFB, 0x3C, 0x61};
+        int a = -1, l = -1;
+        CHECK(bc::enterAt(enter, a, l) && a == 4 && l == 2);
+        CHECK(!bc::nativeAt(enter).ok);
+        CHECK(!bc::enterAt(hit, a, l));
+        // code+0x8E850: 2 argument cells, no locals
+        const uint8_t enter2[10] = {0x37, 0xAB, 0x25, 0xB7, 0x8C, 0xD7, 0x32, 0xAA, 0x50, 0x62};
+        CHECK(bc::enterAt(enter2, a, l) && a == 2 && l == 0);
+        CHECK(bc::handlerOf(0xCD1F) == bc::kHandlerNative && bc::handlerOf(0xAB37) == bc::kHandlerEnter);
+    }
+
+    // --- the intercept: replacing the computer's shot inside the game's own call ---
+    {
+        InterceptPlan p;
+        for (int i = 0; i < kBalls; i++) p.table.on[i] = false;
+        p.table.on[0] = true;
+        p.table.pos[0] = {0.0f, 0.8f};
+        p.table.on[3] = true;  // the 3 is the lowest
+        p.table.pos[3] = {0.3f, -0.5f};
+        p.table.on[7] = true;  // the 7 is on the computer's line
+        p.table.pos[7] = {0.0f, -0.4f};
+        p.sim = 2;
+        p.target = 3;
+        p.lowest = 3;
+        p.heading = 140.0f;
+        p.power = 3.0f;
+        p.valid = true;
+        ShotTable now = p.table;
+        // The computer sends the cue ball straight down the table (travel 270 deg = heading 90) at the 7.
+        float theirs = 90.0f;
+        CHECK(firstContact(now.pos, now.on, theirs) == 7);
+        IcDecision d = interceptDecide(p, 2, theirs, 2.5f, now, false);
+        CHECK(d.verdict == kIcReplace && d.theirs == 7);
+        // Already at the 3: left alone.
+        float at3 = headingFor(0.3f - 0.0f, -0.5f - 0.8f);
+        CHECK(firstContact(now.pos, now.on, at3) == 3);
+        d = interceptDecide(p, 2, at3, 2.5f, now, false);
+        CHECK(d.verdict == kIcLeave && d.theirs == 3);
+        // No plan, another table, the player's cue active, odd arguments: left alone.
+        InterceptPlan none = p;
+        none.valid = false;
+        CHECK(interceptDecide(none, 2, theirs, 2.5f, now, false).verdict == kIcLeave);
+        CHECK(interceptDecide(p, 3, theirs, 2.5f, now, false).verdict == kIcLeave);
+        CHECK(interceptDecide(p, 2, theirs, 2.5f, now, true).verdict == kIcLeave);
+        CHECK(interceptDecide(p, 2, std::nanf(""), 2.5f, now, false).verdict == kIcLeave);
+        CHECK(interceptDecide(p, 2, theirs, 0.0f, now, false).verdict == kIcLeave);
+        // A ball moved 5 mm since the plan, or one more ball on the table: left alone. 2 mm: still the same table.
+        ShotTable moved = now;
+        moved.pos[7].x += 0.005f;
+        CHECK(interceptDecide(p, 2, theirs, 2.5f, moved, false).verdict == kIcLeave);
+        moved = now;
+        moved.pos[0].y += 0.002f;
+        CHECK(interceptDecide(p, 2, theirs, 2.5f, moved, false).verdict == kIcReplace);
+        moved = now;
+        moved.on[9] = true;
+        moved.pos[9] = {0.5f, 0.5f};
+        CHECK(interceptDecide(p, 2, theirs, 2.5f, moved, false).verdict == kIcLeave);
+        // A plan that is out of range is never played.
+        InterceptPlan bad = p;
+        bad.power = 50.0f;
+        CHECK(interceptDecide(bad, 2, theirs, 2.5f, now, false).verdict == kIcLeave);
+        bad = p;
+        bad.target = 0;
+        CHECK(interceptDecide(bad, 2, theirs, 2.5f, now, false).verdict == kIcLeave);
+        // The plan the plugin makes for this table reaches the 3 first.
+        ShotChoice c = chooseShot(p.table.pos, p.table.on, 3);
+        CHECK(c.kind != kShotNone && firstContact(p.table.pos, p.table.on, c.heading) == 3);
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);
