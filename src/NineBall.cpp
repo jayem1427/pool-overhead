@@ -53,7 +53,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.2.0";
+constexpr char kVersion[] = "1.2.1";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -812,6 +812,12 @@ void giveLabelsBack() {
     g_labelsLent = false;
 }
 
+bool g_menuHeld[4];
+bool padState(uint64_t fn, uint32_t control) {
+    auto v = g_inv.try_call<bool>(fn, static_cast<int32_t>(0), control);
+    return v.has_value() && *v;
+}
+
 void menuClose(const char* why) {
     if (g_menuOpen) {
         bool ok = g_inv.invoke_void(N::HUD::_CLOSE_LIST_MENU);
@@ -874,33 +880,42 @@ bool menuOpen(ULONGLONG now) {
     }
     g_menuOpen = true;
     g_menuRow = 0;
+    // A button already down when the list opens is not a press on the list.
+    const uint32_t ctl[4] = {kMenuUp, kMenuDown, kMenuAccept, kMenuCancel};
+    for (int i = 0; i < 4; ++i) g_menuHeld[i] = padState(N::PAD::IS_CONTROL_PRESSED, ctl[i]);
     g_menuSync = 5;  // a highlight set just before opening is sometimes ignored: set it again soon
     g_menuUntil = now + g_menuMs;
     logf("menu: shown (8-Ball, 9-Ball), closes by itself after %d s", g_menuMs / 1000);
     return true;
 }
 
-bool menuPressed(uint32_t control) {
-    auto v = g_inv.try_call<bool>(N::PAD::IS_CONTROL_JUST_PRESSED, static_cast<int32_t>(0), control);
-    return v.has_value() && *v;
+// A press, seen either as "just pressed" or as the button going down between two ticks: a "just
+// pressed" lasts one game frame and a quick tap can fall between two plugin ticks, while the held
+// state lasts as long as the finger is on the button. One press counts once.
+bool menuPressed(int which, uint32_t control) {
+    bool held = padState(N::PAD::IS_CONTROL_PRESSED, control);
+    bool just = padState(N::PAD::IS_CONTROL_JUST_PRESSED, control);
+    bool edge = (held || just) && !g_menuHeld[which];
+    g_menuHeld[which] = held;
+    return edge;
 }
 
 // 0 nothing yet; 8 or 9 picked. Back and the time-out are 8.
 int menuTick(ULONGLONG now) {
     if (!g_menuOpen) return 0;
-    bool up = menuPressed(kMenuUp), down = menuPressed(kMenuDown);
+    bool up = menuPressed(0, kMenuUp), down = menuPressed(1, kMenuDown);
     if (up != down) {
         g_menuRow ^= 1;  // two rows, and the game wraps at both ends
         g_menuSync = 15;
         g_menuUntil = now + g_menuMs;
-        logf("menu: %s highlighted", kMenuWords[g_menuRow]);
+        logf("menu: %s highlighted (%s)", kMenuWords[g_menuRow], up ? "up" : "down");
     }
-    if (menuPressed(kMenuAccept)) {
+    if (menuPressed(2, kMenuAccept)) {
         int game = g_menuRow == 1 ? 9 : 8;
         menuClose("picked");
         return game;
     }
-    if (menuPressed(kMenuCancel)) {
+    if (menuPressed(3, kMenuCancel)) {
         menuClose("back");
         return 8;
     }
