@@ -15,8 +15,13 @@
 //   * The game's 8-ball script still runs underneath: it decides who shoots, its own fouls and its
 //     own end of game. The plugin cannot change that; README.md says what that means in play.
 //
+//   * The computer opponent (ai_nine): its shots that would not hit the lowest ball first are replaced
+//     by a shot at the lowest ball (src\aim.hpp: pot, straight hit, kicks, last-resort safety).
+//   * The calls on screen: by default through the companion Luau script scripts\nineball_hud.luau,
+//     which shows them as the game's own notices (hud_style = luau).
 //   * Research mode (ini, off by default; src\research.hpp): writes what the pool script is and
 //     what it keeps in memory to files, read-only, so a later version can take the rules over.
+//     trap = 1 (src\trap.hpp): hardware breakpoints on four pool natives note who calls them.
 //
 // Everything it sees and decides goes to vise.log with "NineBall:" in front.
 // Settings: NineBall.ini beside the .asi. The game facts this is built on: docs\game-notes.md.
@@ -42,6 +47,7 @@
 #include <vise_natives.hpp>
 
 #include "rules.hpp"
+#include "aim.hpp"
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
@@ -53,7 +59,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.3.0";
+constexpr char kVersion[] = "1.4.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -85,8 +91,10 @@ float g_tableDist = 4.0f;
 bool g_randomRack = true, g_swap89 = false, g_hud = true;
 int g_restMs = 800;
 bool g_log8 = true, g_logThreads = true, g_verbose = true;
-enum HudStyle { kHudLog, kHudHint, kHudPrompt, kHudBottom };
-HudStyle g_hudStyle = kHudHint;
+enum HudStyle { kHudLog, kHudHint, kHudPrompt, kHudBottom, kHudLuau };
+HudStyle g_hudStyle = kHudLuau;
+std::wstring g_hudKindW = L"tip";
+bool g_trapWanted;  // [research] trap = 1: hardware breakpoints on four pool natives (src\trap.hpp)
 bool g_aiNine = true;  // aim the computer's shots at the lowest ball (see aiTakeOver)
 float g_hudSeconds = 3.5f;
 bool g_enforce = true;  // put the cue ball back where it stopped after a legal shot (see enforceCue)
@@ -152,11 +160,23 @@ void loadSettings() {
     g_randomRack = iniInt(ini, L"nineball", L"random_rack", 1) != 0;
     g_swap89 = iniInt(ini, L"nineball", L"swap_8_and_9", 0) != 0;
     g_hud = iniInt(ini, L"nineball", L"hud", 1) != 0;
-    std::wstring style = iniStr(ini, L"nineball", L"hud_style", L"hint");
+    std::wstring style = iniStr(ini, L"nineball", L"hud_style", L"luau");
     g_hudStyle = _wcsicmp(style.c_str(), L"prompt") == 0   ? kHudPrompt
                  : _wcsicmp(style.c_str(), L"bottom") == 0 ? kHudBottom
                  : _wcsicmp(style.c_str(), L"log") == 0    ? kHudLog
-                                                           : kHudHint;
+                 : _wcsicmp(style.c_str(), L"hint") == 0   ? kHudHint
+                                                           : kHudLuau;
+    // Which of the game's notices the companion script uses: tip, toast, banner, big, card, or cycle
+    // (each call the next kind, the kind's name in front: to find the one at the bottom of the screen).
+    g_hudKindW = iniStr(ini, L"nineball", L"hud_kind", L"tip");
+    {
+        static const wchar_t* kinds[] = {L"tip", L"toast", L"banner", L"big", L"card", L"cycle"};
+        bool okKind = false;
+        for (const wchar_t* k : kinds) okKind = okKind || _wcsicmp(g_hudKindW.c_str(), k) == 0;
+        if (!okKind) g_hudKindW = L"tip";
+        for (auto& ch : g_hudKindW) ch = static_cast<wchar_t>(towlower(ch));
+    }
+    g_trapWanted = iniInt(ini, L"research", L"trap", 0) != 0;
     g_hudSeconds = std::clamp(iniFloat(ini, L"nineball", L"hud_seconds", 3.5f), 1.5f, 8.0f);
     g_enforce = iniInt(ini, L"nineball", L"enforce", 1) != 0;
     g_aiNine = iniInt(ini, L"nineball", L"ai_nine", 1) != 0;
@@ -896,10 +916,89 @@ void hudTick(ULONGLONG now) {
     else bottomRemove();
 }
 
+// ---- hud_style = luau: the calls handed to a Luau script ------------------------------------------------
+// The game's own notices (VISE's vise.gameui: tip, toast, banner, ...) are open to Luau scripts only, and
+// vise-luau's vise_luau_queue_source cannot be used while it watches the scripts folder (it answers
+// "unavailable"; VISE's README: one or the other). So the plugin keeps a small mailbox in a page of its
+// own, at the first of a few fixed addresses that is free, and the companion script
+// scripts\nineball_hud.luau (in this repository) reads it each tick with vise.memory.read (a checked
+// read) and shows each new call with vise.gameui.notice. Nothing of the game's is written.
+// Layout (256 bytes): "NINEBALL", u32 version 1, u32 seq, f32 seconds, u32 process id, char kind[16],
+// char title[32], char text[180], u32 seq again. seq is odd while the plugin writes.
+constexpr uintptr_t kMailboxAt[] = {0x4E4E42000000ull, 0x5E4E42000000ull, 0x6E4E42000000ull, 0x3E4E42000000ull};
+struct Mailbox {
+    char magic[8];
+    uint32_t version;
+    volatile uint32_t seq;
+    float seconds;
+    uint32_t pid;
+    char kind[16];
+    char title[32];
+    char text[180];
+    volatile uint32_t seqTail;
+};
+static_assert(sizeof(Mailbox) == 256, "the companion script reads 256 bytes");
+static_assert(offsetof(Mailbox, seq) == 12 && offsetof(Mailbox, seconds) == 16 && offsetof(Mailbox, pid) == 20 && offsetof(Mailbox, kind) == 24 &&
+                  offsetof(Mailbox, title) == 40 && offsetof(Mailbox, text) == 72 && offsetof(Mailbox, seqTail) == 252,
+              "the offsets scripts\\nineball_hud.luau reads");
+Mailbox* g_box;
+bool g_boxTried;
+std::string g_hudKind = "tip";
+
+bool mailboxOpen() {
+    if (g_box) return true;
+    if (g_boxTried) return false;
+    g_boxTried = true;
+    for (uintptr_t at : kMailboxAt) {
+        void* p = VirtualAlloc(reinterpret_cast<void*>(at), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) continue;
+        if (reinterpret_cast<uintptr_t>(p) != at) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            continue;
+        }
+        g_box = static_cast<Mailbox*>(p);
+        memcpy(g_box->magic, "NINEBALL", 8);
+        g_box->version = 1;
+        g_box->pid = GetCurrentProcessId();
+        g_box->seq = g_box->seqTail = 0;
+        logf("hud luau: mailbox at 0x%llX; scripts\\nineball_hud.luau shows the calls as game notices (kind %s)",
+             static_cast<unsigned long long>(at), g_hudKind.c_str());
+        return true;
+    }
+    logf("hud luau: none of the mailbox addresses is free: the hint box is used (hud_style = hint)");
+    return false;
+}
+
+void mailboxClose() {
+    if (!g_box) return;
+    g_box->magic[0] = 0;
+    VirtualFree(g_box, 0, MEM_RELEASE);
+    g_box = nullptr;
+}
+
+bool mailboxPost(const char* title, const char* text, float seconds) {
+    if (!mailboxOpen()) return false;
+    uint32_t s = g_box->seq;
+    if (s & 1) s++;
+    g_box->seq = s + 1;  // odd: being written
+    MemoryBarrier();
+    g_box->seconds = seconds;
+    strncpy_s(g_box->kind, g_hudKind.c_str(), _TRUNCATE);
+    strncpy_s(g_box->title, title, _TRUNCATE);
+    strncpy_s(g_box->text, text, _TRUNCATE);
+    MemoryBarrier();
+    g_box->seqTail = s + 2;
+    MemoryBarrier();
+    g_box->seq = s + 2;
+    if (g_verbose) logf("hud luau: posted call %u (%s, %.1f s)", (s + 2) / 2, g_hudKind.c_str(), seconds);
+    return true;
+}
+
 void hint(const char* titleIn, const char* bodyIn, float seconds) {
     logf("hud: [%s] %s", titleIn, bodyIn);
     if (!g_hud || g_hudStyle == kHudLog) return;
-    if (g_hudStyle == kHudHint) {
+    if (g_hudStyle == kHudLuau && mailboxPost(titleIn, bodyIn, std::min(seconds, g_hudSeconds))) return;
+    if (g_hudStyle == kHudHint || g_hudStyle == kHudLuau) {
         // The text is kept alive here in case the hint box reads it after the call returns.
         static std::string kept[16];
         static int keptAt;
@@ -1123,6 +1222,7 @@ int menuTick(ULONGLONG now) {
 }
 
 #include "research.hpp"
+#include "trap.hpp"
 
 // ---- following one pool game -----------------------------------------------------------------------
 enum Phase { kIdle, kPre, kPlay9, kOver9, kWatch8 };
@@ -1157,7 +1257,7 @@ int g_youShots, g_oppShots;
 bool g_aiOff;                       // ai_nine stood down for this game
 int g_aiTaken, g_aiLeft, g_aiFails;
 bool g_aiCheck;                     // check on the next tick that our shot is the one being played
-nb::AimPlan g_aiPlan;
+nb::ShotChoice g_aiPlan;
 
 // 9-ball
 nb::Roles g_roles;
@@ -1747,6 +1847,7 @@ void leave(const char* why, const Snap* last) {
          g_sim.id, why, kPhaseNames[g_phase], g_shots, g_youShots, g_oppShots, g_ruled, g_aiTaken, g_aiLeft);
     if (g_restValid) logBalls("at the last reading", g_rest);
     research::gameEnded(last ? facts(*last) : g_restValid ? facts(g_rest) : "no last reading");
+    trap::gameLeft();
     stopChoosing("the game ended");
     g_phase = kIdle;
     g_sim = SimRef{};
@@ -1861,18 +1962,34 @@ void aiTakeOver(const Snap& s) {
         logf("ai: shot %d: the opponent aims at the %d already (heading %.2f, power %.2f): left alone", g_shots, lowest, s.heading, s.power);
         return;
     }
-    nb::AimPlan plan = nb::planShot(balls, on, target);
-    int ours = plan.ok ? nb::firstContact(balls, on, plan.heading) : -1;
-    if (!plan.ok || ours != target) {
-        logf("ai: shot %d: no clear line to the %d (first ball on our line: slot %d): the opponent's shot stands", g_shots, lowest, ours);
+    nb::ShotChoice plan = nb::chooseShot(balls, on, target);
+    if (plan.kind == nb::kShotNone) {
+        logf("ai: shot %d: no shot could be worked out for the %d (cue ball or ball not on the bed): the opponent's shot stands", g_shots, lowest);
         return;
+    }
+    char how[200];
+    switch (plan.kind) {
+        case nb::kShotPot:
+            sprintf_s(how, "pocket %d, cut %.1f, ghost ball (%+.3f,%+.3f)", plan.pocket, plan.cut, plan.aim.x, plan.aim.y);
+            break;
+        case nb::kShotKick:
+        case nb::kShotKick2:
+        case nb::kShotBest:
+            sprintf_s(how, "%d cushion(s)%s%s at (%+.3f,%+.3f)%s%s", plan.cushions, plan.cushions ? ": " : "",
+                      plan.cushions ? nb::kRailName[plan.rail[0]] : "", plan.railAt[0].x, plan.railAt[0].y, plan.cushions > 1 ? " then " : "",
+                      plan.cushions > 1 ? nb::kRailName[plan.rail[1]] : "");
+            break;
+        case nb::kShotSafety:
+            sprintf_s(how, "LAST RESORT: nothing reaches the %d first; slot %d is in the way", lowest, plan.blocker);
+            break;
+        default: sprintf_s(how, "straight, path %.2f m", plan.length); break;
     }
     float wx, wy;
     toWorld(b, b.b[0].x, b.b[0].y, wx, wy);
-    logf("ai: shot %d: the opponent aimed at slot %d (heading %.2f, power %.2f, offset (%.3f,%.3f)); the %d is on: our shot heading %.2f, "
-         "power %.2f, %s%d, cut %.1f, ghost ball (%+.3f,%+.3f), from (%+.3f,%+.3f)",
-         g_shots, theirs, s.heading, s.power, s.spin[0], s.spin[1], lowest, plan.heading, plan.power,
-         plan.pocket >= 0 ? "pocket " : "full hit, no open pocket ", plan.pocket, plan.cut, plan.aim.x, plan.aim.y, b.b[0].x, b.b[0].y);
+    logf("ai: shot %d: the opponent aimed at slot %d (heading %.2f, power %.2f, offset (%.3f,%.3f)); the %d is on: our shot: %s, heading %.2f, "
+         "power %.2f, margin %.2f deg, path %.2f m, %s, from (%+.3f,%+.3f)",
+         g_shots, theirs, s.heading, s.power, s.spin[0], s.spin[1], lowest, nb::shotKindName(plan.kind), plan.heading, plan.power, plan.margin,
+         plan.length, how, b.b[0].x, b.b[0].y);
     if (!nativeSetBall(g_sim.id, 0, wx, wy) || !nativeHit(g_sim.id, plan.heading, plan.power)) {
         logf("ai: a call failed: off for the rest of this game");
         g_aiOff = true;
@@ -2016,6 +2133,7 @@ void idleTick(const SimRef* sims, int n, ULONGLONG now) {
     if (g_logThreads) logNewThreads();
     // The research files first: reading the script heap takes a moment, and the choice list is on a timer.
     research::gameFound(best->id, best->ptr, facts(bestSnap));
+    trap::gameFound();
     follow(*best, bestSnap, fresh, GetTickCount64());
 }
 
@@ -2049,6 +2167,7 @@ void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
     ULONGLONG now = GetTickCount64();
     hudTick(now);
+    trap::tick(now);
     if (g_phase == kIdle) {
         if (now < g_nextScan) return;
         g_nextScan = now + 250;
@@ -2083,6 +2202,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&onTick), &g_module);
     loadSettings();
+    g_hudKind.clear();
+    for (wchar_t ch : g_hudKindW) g_hudKind.push_back(static_cast<char>(ch));
     research::g_on = g_researchWanted;
     research::g_full = g_researchFull;
     research::g_dumps = g_researchDumps;
@@ -2090,12 +2211,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s, %.1f s), enforce %d, ai_nine %d, research %d%s",
+    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, research %d%s%s",
          kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
          g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud,
-         g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : g_hudStyle == kHudBottom ? "bottom" : "log", g_hudSeconds, g_enforce,
+         g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : g_hudStyle == kHudBottom ? "bottom" : g_hudStyle == kHudLuau ? "luau" : "log",
+         g_hudStyle == kHudLuau ? ", kind " : "", g_hudStyle == kHudLuau ? g_hudKind.c_str() : "", g_hudSeconds, g_enforce,
          g_aiNine, g_researchWanted,
-         g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "");
+         g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "", g_trapWanted ? ", trap 1 (hardware breakpoints on 4 pool natives)" : "");
+    if (g_hud && g_hudStyle == kHudLuau) mailboxOpen();  // early, so the companion script finds it before the first call
     return VISE_OK;
 }
 
@@ -2103,6 +2226,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     if (g_host.get() != host) return;
     (void)g_host.unregister_tick(g_tick);
     hidClose();
+    trap::shutdown();
+    mailboxClose();
     research::close();
     // Natives cannot be called from here, so a list that is open at this very moment stays until
     // the game closes it. It is open for a few seconds at the start of a pool game only.

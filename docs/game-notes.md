@@ -39,6 +39,12 @@ only) and, to undo a rack that did not hold, `_PLACE_POOL_BALLS(sim, false)`.
     +1 per simulated update, stops at 299), `+0xBD0DC` aiming enabled, `+0xBD0DD` hit pending, `+0xBD0DE` cue active.
 - Table coordinates: x across, y along, origin mid-bed. Head spot (0, +0.6465), foot spot (0, -0.6465).
   Ball radius 0.0355. Pockets: (±0.645, ±1.261) and (±0.695, 0).
+- Cushions (measured, 1.3.0 session): the cushion events of the shot records put a ball's centre at
+  |x| 0.57-0.58 on the long cushions (63 events) and |y| 1.19-1.20 on the short ones (29 events),
+  logged to two decimals; a few lower values are fast balls caught a frame early, 0.62-0.63 are in
+  pocket jaws. `src\aim.hpp` uses 0.578 and 1.193 as the lines a ball's centre turns at: a 2:1 bed of
+  about 1.23 x 2.46 m between the cushion noses. The ±0.683 / ±1.293 "on the table" bounds are the
+  simulation's off-table test, not the cushions.
 - The simulation steps while a hit is pending or aiming is disabled, so the frame counter also runs
   outside shots; it is the reset to 0 that marks a hit.
 - When the simulation pockets a ball it also raises a game event. Moving a ball out of play with
@@ -146,7 +152,7 @@ by an interpreter; script objects live in a garbage-collected heap; a few thread
   behind the head string after shots that the 9-ball referee called legal (shots 4, 9, 13, 16, 19, 24 of the
   game), and after the referee's fouls too.
 
-## Written by the plugin (1.2.0, 1.3.0)
+## Written by the plugin (1.2.0 to 1.4.0)
 
 - `MISC::_SET_POOL_BALL_POSITION` on slot 0, only to put the cue ball back where a legal shot left it
   (`enforce = 1`). The handler looks the slot up like any other and was documented with "no check on slot", but the
@@ -156,7 +162,10 @@ by an interpreter; script objects live in a garbage-collected heap; a few thread
   computer (frame counter 1 to 3, no object ball moved yet, cue ball within 0.3 m of where it stood) whose
   line does not reach the lowest ball first: `_SET_POOL_BALL_POSITION(sim, 0, start)` then
   `_HIT_POOL_CUE_BALL(sim, heading, power, 0/0, null ped)`. The next reading must show that heading and
-  power, or after two misses it stops for the game. Not yet seen in the game.
+  power, or after two misses it stops for the game. Seen working in 1.3.0 (shots 16, 18, 20, 22). 1.4.0 plays
+  it whenever the computer's line does not reach the lowest ball first (see `src\aim.hpp`).
+- 1.4.0: a 4 KB page of its own (`VirtualAlloc` at a fixed address) for the shot calls, read by
+  `scripts\nineball_hud.luau`; with `trap = 1`, the debug registers of the process's threads.
 - The small line on screen: `PLAYER::_REGISTER_STANDALONE_INTERACTION` (definition `0x86466347`, the player,
   zero vectors, offset flag on), `VISE::_SET_INTERACTION_PROMPT_TEXT`, `PLAYER::_GRANT_INTERACTION`,
   `PLAYER::_UNREGISTER_STANDALONE_INTERACTION` after `hud_seconds`. This build has no text drawing, subtitle or
@@ -218,9 +227,74 @@ One 9-ball game of 15 shots against the computer, then the game ended its simula
   camera, checked with `HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION` to land near (0.5, 0.84) of
   the screen. Not seen in the game.
 
+## Seen in the game (third test, 1.3.0; log and recording game3.mkv)
+
+- **Whose shot** came out alternating you / opponent as the game played it.
+- **ai_nine's take-over works.** Shots 16, 18, 20 and 22: the plugin put the cue ball back and called
+  `_HIT_POOL_CUE_BALL`; the next reading showed its heading and power at frame 1 ("our shot is being
+  played"). The cue ball had already moved 0.1-0.2 m by then (the game's hit and ours in one frame).
+- **But it gave up five times** (shots 2, 4, 8, 10, 13): its only fallback was a full hit on the ball's
+  centre, and when another ball was on that line the opponent's 8-ball shot stood ("first ball on our
+  line: slot 7"). 1.4.0 replaces this with the chooser in `src\aim.hpp`; replayed on the ball positions
+  logged before those five shots it picks a straight partial hit (shots 2, 4, 10) or a one-cushion kick
+  off the +x cushion (shots 8, 13); for the other six of the computer's shots it picks a pot.
+- **`hud_style = bottom`** (interaction prompt in front of the camera) was not readable either.
+
+## Showing text: what a plugin can reach (VISE 0.3.2 as installed)
+
+- The game's own notices and HUD messages are built by VISE's core (`game ui surfaces: hud=ready (types
+  0,1,3,4,6,7,8,11,12)`) and handed only to `vise-luau.asi` (`vise_luau_set_gameui_bridge`, called by the
+  core). `vise_core.dll` exports nothing else for it; Luau sees it as `vise.gameui` (`notice(kind, title,
+  body, picture, seconds, answers)`, kinds tip/toast/banner/big/card/choice -> HUD types 4/11/0/1/12/7).
+  Which kind is drawn at the bottom centre is not known.
+- `vise_luau_queue_source` (exported by `vise-luau.asi`) returns 7 (`unavailable`) while the plugin
+  watches a scripts folder: its first check is the "watching" flag at state `+0x1F0`, set by
+  `vise_luau_watch_directory`, and the tick reads queued source only when that flag is clear. VISE's
+  README says the same (queue source *or* watch a folder). This install watches `bin\scripts`, so a
+  plugin cannot hand Luau a script that way.
+- `vise.memory.read(address, size)` checks only that the address is a whole number in range, then
+  reads with `VirtualQuery` / `ReadProcessMemory`: any readable memory of the process, including a page a
+  plugin allocated. That is the 1.4.0 channel: the plugin allocates one page at the first free one of
+  0x4E4E42000000, 0x5E4E42000000, 0x6E4E42000000, 0x3E4E42000000 and the companion script polls it.
+- VISE's own natives (`vise_core.dll`): `VISE::_SHOW_HINT`, `_SET_TEXT_LABEL`, `_CLEAR_TEXT_LABEL`,
+  `_SET_INTERACTION_PROMPT_TEXT`, `_ADD_TEXT_MESSAGE`. None posts a HUD message.
+- The overlay (`vise.ui.on_hud` with `draw_text`, any size and place on screen): bound only by the core's
+  DX12 ImGui overlay, which `vise.ini` turns off here (`enable_overlay=false`, logged at start).
+  `vise-menu` has its own D3D11 overlay and does not bind the Luau UI bridge. Turning the core overlay on
+  would mean an ImGui frame every rendered frame, and whether its DX12 hook draws at all under LarpCity
+  (which `vise-menu` reaches through D3D11) is not known. Not used.
+
+## The trap (1.4.0, `trap = 1`; not run in the game yet)
+
+- Hardware execute breakpoints on the handlers (image RVAs) `0x3E891B0` `_HIT_POOL_CUE_BALL`, `0x4464590`
+  `STAT_POOL_GAME_ENDED`, `0x3E84D40` `GET_BALL_FIRST_CONTACT_EVENT`, `0x3E86940`
+  `GET_NUMBER_OF_BALL_CUSHION_HITS` (from research.hpp's table, which the 1.1.0 index.txt files list as
+  handler addresses). Before arming: research mode's seven code checks, and each address must follow
+  padding (CC/C3/90).
+- DR0-DR3 / DR7 (L0-L3, execute, length 1) are set on every thread of the process by a worker thread that
+  suspends one thread at a time. A thread whose DR7 already has local or global bits for slots 0-3 that
+  are not ours is left alone. Set again 10 s and 60 s after the first time, for threads that started
+  since.
+- The vectored exception handler (first in the chain) takes only single-step exceptions at one of the
+  four addresses; it sets RF and continues. For a caller (return address on top of the stack) not seen
+  before it copies the registers, unwinds the chain with `RtlLookupFunctionEntry`/`RtlVirtualUnwind`
+  (falling back to the return address on the stack where there is no unwind data), copies 32 stack
+  words, and looks for the interpreter's run state: a register among rbp, rbx, rsi, rdi, r12-r15 whose
+  `+0x08` is one of the script thread objects (read from the thread array before arming); then `+0x48`
+  frame, frame `+0` ip, `+8` program, program `+0x10` hash, `+0xE8` code, and 64 bytes of bytecode at
+  ip - 16. After 20000 hits a hitting thread drops its breakpoints. With the trap disarmed, a breakpoint
+  left on some thread is cleared on that thread at its first hit.
+- Tested outside the game with dummy functions and a fake run state in rbp (worker, handler, unwinding,
+  dedup, dump files, disarm). Not known: whether the game's threads keep debug registers (the emulator
+  could reset thread contexts), whether the game image has unwind data registered (if not, the chain is
+  the stack's top return address only and the stack copy has the rest), and whether the interpreter
+  calls natives with the run state still in rbp.
+
 ## Not known
 
-- Which program is the pool game, where its variables are, and what they mean (see above: not found).
+- Which program is the pool game, where its variables are, and what they mean (see above: not found;
+  `trap = 1` is the next attempt).
+- Which `vise.gameui` notice kind the game draws at the bottom centre.
 - Whether the bytecode of a program is one block starting at `+0xE8`, and how long it is: the
   dump takes everything up to the end of the memory region (at most 4 MB).
 - The scripts on disk could not be read (the archive is not in a readable form).

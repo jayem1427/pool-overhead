@@ -5,15 +5,23 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.3.0).** 1.2.1 was played once (log and screen recording): the list menu, the 9-ball rack
-and the referee worked, and twice the plugin put the cue ball back after the game had moved it. The
-small prompt line of 1.2 was not readable (a small mark near the bottom of the screen). 1.3.0:
+**Status (1.4.0).** 1.3.0 was played once (log and recording): whose shot it was came out right every
+time, and the plugin's take-over of the computer's shot worked (four shots were played with its heading
+and power). But on five of the computer's turns it found no clear line to the lowest ball and let the
+computer's 8-ball shot stand, and the `bottom` line was not readable. 1.4.0:
 
-- the calls go back to the hint box by default; `hud_style = bottom` tries a line near the bottom
-  centre (see [Known limits](#known-limits): not seen in the game yet);
-- every shot is put down to you or the opponent, and the calls say whose it was;
-- `ai_nine = 1`: when the computer's shot would not hit the lowest ball first, the plugin plays its own
-  shot at the lowest ball instead (not seen in the game yet).
+- **The opponent always plays at the lowest ball.** Its own shot stands only if it already hits the lowest
+  ball first. Otherwise the plugin plays, best first: a pot, a straight hit (full or partial), a kick off
+  one cushion, off two cushions, the hit with the most margin, and as a last resort a soft hit straight at
+  the ball although a ball is in the way. Replayed offline on the five abandoned turns of the 1.3.0 log,
+  it now picks three straight hits and two one-cushion kicks. Not seen in the game yet.
+- **The calls as one of the game's own notices** (`hud_style = luau`, the default): a short line, gone
+  after `hud_seconds`. VISE lets only Luau scripts post the game's notices, so the plugin hands each call
+  to the companion script `scripts\nineball_hud.luau`, which must be installed too (below). Which of the
+  game's notice kinds sits at the bottom of the screen is not known yet: `hud_kind` picks it (`tip` by
+  default; `cycle` tries them in turn). Not seen in the game yet.
+- **Research:** `trap = 1` notes who calls four of the pool natives (hardware breakpoints, see
+  [Research mode](#research-mode)).
 
 Turns, groups and the end of the game are still the game's 8-ball ones, see [Known limits](#known-limits).
 
@@ -27,7 +35,7 @@ Turns, groups and the end of the game are still the game's 8-ball ones, see [Kno
   the 9 in the middle, the others in a random order. The balls 10 to 15 are taken off the table.
   Picking 8-ball again before the break puts the game's own rack back.
 - **The referee.** After every shot the plugin reads the game's own record of it and calls it by
-  the WPA 9-ball rules, on screen (the hint box, or with `hud_style = bottom` one line near the bottom)
+  the WPA 9-ball rules, on screen (one of the game's notices through the companion script, or the hint box)
   and in full in `vise.log`. It says whose shot it was (yours or the opponent's: the game makes your
   cue active when your turn begins):
   - the lowest ball on the table must be the first ball the cue ball hits;
@@ -40,10 +48,21 @@ Turns, groups and the end of the game are still the game's 8-ball ones, see [Kno
 
 - **The opponent.** With `ai_nine = 1`, at the first moment of each of the computer's shots the plugin
   checks whether its line hits the lowest ball first. If not, it puts the cue ball back where it
-  stood and plays its own shot at the lowest ball with the game's `MISC::_HIT_POOL_CUE_BALL`: a
-  ghost-ball shot at the best pocket with a clear path, else a full hit on the ball. You may see the
-  cue ball jump back a few centimetres as it starts. If no ball is in the way of its line, the
-  computer's own shot stands.
+  stood and plays its own shot at the lowest ball with the game's `MISC::_HIT_POOL_CUE_BALL`, the first
+  of these that works (`src\aim.hpp`):
+  1. a pot: a ghost-ball shot at the best pocket, both paths clear;
+  2. a straight hit: a line on which the lowest ball is the first ball met, at least 0.6 degrees wide
+     (a full hit if the line is clear, else the middle of the widest partial window);
+  3. a one-cushion kick: the ball mirrored across a cushion, the cue ball sent at the mirror point, the
+     path cue ball -> cushion -> ball clear of the other balls and the cushion point not in a pocket's
+     mouth, and the same result within 0.2 degrees either side;
+  4. a two-cushion kick, the same with the ball mirrored twice;
+  5. of every heading that reaches the ball first (straight, one or two cushions) the middle of the
+     widest run;
+  6. last resort: a soft hit straight at the ball although a ball is in the way (`LAST RESORT` in the log).
+
+  Power grows with the length of the path (kicks harder, the last resort soft). You may see the cue ball
+  jump back a few centimetres as it starts. `ai:` lines in `vise.log` say which kind of shot it played.
 
 ## Controls
 
@@ -60,7 +79,10 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 
 1. Install [VISE](https://github.com/letilav0/VISE/releases) beside your runner's exe (for larp, `bin\`).
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
-3. Start the game. `vise.log` shows `NineBall: 1.3.0 loaded: ...` once it's in.
+3. Copy `scripts\nineball_hud.luau` into VISE's `scripts\` folder (beside `plugins\`; VISE loads the
+   scripts there by itself). It shows the shot calls on screen; without it, use `hud_style = hint`.
+4. Start the game. `vise.log` shows `NineBall: 1.4.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
+   and `nineball_hud: NineBall's mailbox found at ...` once both are in.
 
 ## Settings (`NineBall.ini`)
 
@@ -74,7 +96,8 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `random_rack` | `1` | `0` = the balls 2 to 8 always in the same places |
 | `nineball` | `swap_8_and_9` | `0` | Workaround: the black 8-ball plays the 9, the striped 9 plays the 8 (see below) |
 | `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only |
-| `nineball` | `hud_style` | `hint` | `hint` = the game's hint box, `bottom` = one line near the bottom centre (try-out, falls back to the hint box), `prompt` = the 1.2 prompt line on your character, `log` = `vise.log` only |
+| `nineball` | `hud_style` | `luau` | `luau` = one of the game's notices, shown by `scripts\nineball_hud.luau`; `hint` = the game's hint box; `bottom` = the 1.3 try-out line (not readable); `prompt` = the 1.2 prompt line on your character; `log` = `vise.log` only |
+| `nineball` | `hud_kind` | `tip` | With `luau`: `tip`, `toast`, `banner`, `big`, `card`, or `cycle` (each call the next kind, its name in front) |
 | `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
 | `nineball` | `enforce` | `1` | After a legal 9-ball shot, put the cue ball back where it stopped if the game moved it (below) |
 | `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball (above) |
@@ -83,6 +106,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
 | `research` | `probe_cells` | `0x4415F0,...` | Offsets into the script region whose words the probe lines show |
 | `research` | `full_heap_every_snapshot` | `0` | `1` = 18 MB per snapshot instead of only the changes |
+| `research` | `trap` | `0` | `1` = hardware breakpoints on four pool natives while a game is followed (below) |
 | `debug` | `log_8ball_shots` | `1` | Also log every shot of 8-ball games (nothing is changed) |
 | `debug` | `log_script_threads` | `1` | Log the name hashes of scripts that started with the pool game |
 | `debug` | `verbose` | `1` | Log every ball placed and every event of every shot |
@@ -113,15 +137,18 @@ What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`)
   a legal shot is announced as the rack won, but the game plays on.
 - **Ball in hand after a 9-ball foul** is only there when the game also calls a foul; the plugin cannot
   start the game's "move cue ball" mode.
-- **`hud_style = bottom`** is a try-out. The game's own bottom line ("Take your shot", "Wait your
-  turn") is a HUD message posted by the pool script; the game's functions for it take an object of the
-  script heap, and VISE builds such messages only for Luau scripts, so a plugin cannot post one.
-  `bottom` uses the interaction prompt of 1.2 placed at a point in front of the camera that the game's
-  own projection puts at the bottom centre, moved with the camera. It carries the prompt's button glyph.
-  Whether the game draws it in full there or only as a mark is not known; `hint` is the default.
+- **The calls on screen** need the companion script: the game's notices are posted by VISE for Luau
+  scripts only (`vise.gameui`), and VISE's way for a plugin to hand a script source
+  (`vise_luau_queue_source`) is closed while VISE watches the scripts folder, as it does here. So the
+  plugin writes each call into a 256-byte block of its own memory at a fixed address and the script reads
+  it every tick. Which notice kind appears at the bottom of the screen, above the game's own "Take your
+  shot" line, is not known: try `hud_kind = cycle` for one game and keep the kind that sits right.
+  `hud_style = bottom` (1.3) was not readable in the game.
 - **`ai_nine`** acts one tick after the computer's hit (the game's script hits, the simulation moves the
-  ball, then the plugin sees it). Its aim does not use spin or position play, and its power is a guess
-  from the distances. Not seen in the game yet.
+  ball, then the plugin sees it). Its aim does not use spin or position play. Kicks assume the cue ball
+  leaves a cushion at the angle it came in (no spin, no loss), with cushion lines measured from the
+  1.3.0 shot records; the power is a guess from the path length. A partial hit or a kick that reaches
+  the right ball can still be a 9-ball foul (no cushion after the contact).
 - **Whose shot** is read from the game's "cue active" byte; if a turn of yours ever passes without it,
   that shot would be taken for the computer's (the log says which it took each shot to be).
 - **Not implemented:** the push-out, three consecutive fouls, the break's four-balls-to-a-cushion
@@ -133,7 +160,8 @@ What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`)
 
 It never writes to the game's memory. It reads it (after checking the build), changes ball positions
 only through the game's own `MISC::_SET_POOL_BALL_POSITION`, and plays the computer's replaced shots
-through the game's own `MISC::_HIT_POOL_CUE_BALL`.
+through the game's own `MISC::_HIT_POOL_CUE_BALL`. The call mailbox is a page the plugin allocates for
+itself. With `trap = 1` (off by default) it sets the CPU's debug registers of the game's threads.
 [docs/game-notes.md](docs/game-notes.md) has the details.
 
 ## Research mode
@@ -149,6 +177,25 @@ NineBall: probe shot_start: region 0x2836B0000 | +0x4415F0=3(4.2e-45) +0x5972C4=
 The default cells are candidates from the 1.1.0 dumps (see `docs\game-notes.md`): `+0x4415F0` rose by
 one at each of five of six "the game moved the cue ball" events and changed at no other event.
 
+**Trap** (`trap = 1`, independent of `research`): "catch the pool script in the act". When a pool game is
+found, the plugin puts a hardware execute breakpoint (debug registers DR0-DR3, set on every thread of the
+process through `SetThreadContext` from a short-lived thread; nothing is patched) on the handlers of
+`MISC::_HIT_POOL_CUE_BALL`, `STAT_POOL_GAME_ENDED`, `GET_BALL_FIRST_CONTACT_EVENT` and
+`GET_NUMBER_OF_BALL_CUSHION_HITS`. A vectored exception handler notes each distinct caller (the caller
+chain, the stack, and, if a register holds the script interpreter's run state, the script thread, program
+and bytecode position) and lets the native run. Per caller one line and one small file:
+
+```
+NineBall: trap: HIT_POOL_CUE_BALL caller 1: SCRIPT: thread id 7 name 0x..., program 0x... hash 0x..., ip ... = code+0x..., run state in rbp | thread ... | chain game+0x... <- ...
+NineBall: trap: GET_NUMBER_OF_BALL_CUSHION_HITS caller 2: GAME CODE (no script run state in the registers) | ...
+```
+
+Files: `nineball-research\trap-<date>-<time>\caller_NN_<native>.txt` (registers, chain, stack, bytecode
+around the position, the script thread object). The breakpoints come off when the game ends
+(`trap: off (...)` with the hit counts) and when the plugin unloads; threads whose debug registers are
+already in use are left alone; the plugin stays loaded until the game exits once the trap was armed. Its
+own replaced shots show up as a caller in `vise_core.dll` (VISE's native call).
+
 `dumps = 1` brings back the 1.1.0 files in `nineball-research\game-<date>-<time>\` (20 to 60 MB a
 game, the game stops for a moment at each snapshot): `index.txt`, the script threads and programs,
 `001_found_heap.bin`, `NNN_<event>_diff.txt`. `python -I tools\nbresearch.py events|cells <folder>`
@@ -161,7 +208,7 @@ Set `VISE_SDK` to the SDK folder (the one with `include\vise.h`), or put it in `
 
 ```
 build.cmd          -> bin\NineBall.asi, bin\NineBall.ini
-tests\run.cmd      -> the rack and rule tests (no game needed)
+tests\run.cmd      -> the rack, rule and aim tests (no game needed)
 ```
 
 ## Licence

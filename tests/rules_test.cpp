@@ -2,8 +2,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "../src/aim.hpp"
 #include "../src/rules.hpp"
 
 using namespace nb;
@@ -330,6 +332,120 @@ int main() {
         CHECK(!planShot(balls, on, 1).ok);
         // Whose shot: the cue-active rise.
         CHECK(playersShot(true) && !playersShot(false));
+    }
+
+    // ---- aim.hpp: kicks and the order of choice ----
+    auto nearf = [](float a, float b, float tol) { return std::fabs(a - b) <= tol; };
+    // Mirror points across each cushion line, and mirroring twice is the identity.
+    {
+        XY p{0.2f, 0.3f};
+        CHECK(nearf(mirrorAcross(p, 0).x, 2 * kCushX - 0.2f, 1e-5f) && mirrorAcross(p, 0).y == 0.3f);
+        CHECK(nearf(mirrorAcross(p, 1).x, -2 * kCushX - 0.2f, 1e-5f) && mirrorAcross(p, 1).y == 0.3f);
+        CHECK(mirrorAcross(p, 2).x == 0.2f && nearf(mirrorAcross(p, 2).y, 2 * kCushY - 0.3f, 1e-5f));
+        CHECK(mirrorAcross(p, 3).x == 0.2f && nearf(mirrorAcross(p, 3).y, -2 * kCushY - 0.3f, 1e-5f));
+        for (int r = 0; r < 4; r++) {
+            XY q = mirrorAcross(mirrorAcross(p, r), r);
+            CHECK(nearf(q.x, p.x, 1e-5f) && nearf(q.y, p.y, 1e-5f));
+        }
+        // a point on the line is its own mirror
+        XY onLine{kCushX, 0.4f};
+        CHECK(nearf(mirrorAcross(onLine, 0).x, kCushX, 1e-5f));
+    }
+    // Pocket mouths on the cushion lines.
+    {
+        CHECK(onCushion(XY{kCushX, 0.5f}, 0));
+        CHECK(!onCushion(XY{kCushX, 0.05f}, 0));             // side pocket
+        CHECK(!onCushion(XY{-kCushX, -1.15f}, 1));           // corner
+        CHECK(onCushion(XY{0.0f, kCushY}, 2));
+        CHECK(!onCushion(XY{0.52f, -kCushY}, 3));            // corner
+    }
+    // The trace: a bounce off the +x cushion reaches a ball at the mirrored aim; a pocket mouth stops it.
+    {
+        XY balls[kBalls] = {};
+        bool on[kBalls] = {};
+        balls[0] = {0.2f, 0.8f};
+        balls[3] = {0.2f, -0.4f};
+        on[0] = on[3] = true;
+        XY m = mirrorAcross(balls[3], 0);
+        float h = headingFor(m.x - balls[0].x, m.y - balls[0].y);
+        Trace t = traceShot(balls, on, h, 1);
+        CHECK(t.first == 3 && t.cushions == 1 && t.rail[0] == 0 && !t.mouth);
+        CHECK(nearf(t.at[0].x, kCushX, 1e-4f) && nearf(t.at[0].y, 0.2f, 1e-3f));  // halfway: angle in = angle out
+        CHECK(reaches(balls, on, h, 3, 1) && !reaches(balls, on, h, 3, 0));
+        // the length is cue -> cushion -> contact
+        float l1 = std::hypot(kCushX - 0.2f, 0.6f);
+        CHECK(t.length > l1 && t.length < 2.0f * l1);
+        // the cue ball at y = 0.4 to a ball at y = -0.4 by +x meets the cushion at y = 0: the side pocket
+        balls[0] = {0.0f, 0.4f};
+        balls[3] = {0.0f, -0.4f};
+        m = mirrorAcross(balls[3], 0);
+        t = traceShot(balls, on, headingFor(m.x - balls[0].x, m.y - balls[0].y), 1);
+        CHECK(t.mouth && t.first == -1);
+        // straight down the table with nothing in the way: one cushion, no ball, maxCush 0 stops at the cushion
+        balls[3] = {0.3f, -0.3f};
+        t = traceShot(balls, on, headingFor(0.0f, -1.0f), 0);
+        CHECK(t.first == -1 && t.cushions == 0);
+        // the same heading with one cushion allowed comes back up the table and misses too
+        t = traceShot(balls, on, headingFor(0.0f, -1.0f), 1);
+        CHECK(t.cushions == 1 && t.rail[0] == 3 && t.first == -1);
+    }
+    // The order of choice.
+    {
+        XY balls[kBalls] = {};
+        bool on[kBalls] = {};
+        // Open table: a pot.
+        balls[0] = {0.0f, 0.6f};
+        balls[1] = {0.0f, -0.3f};
+        on[0] = on[1] = true;
+        ShotChoice s = chooseShot(balls, on, 1);
+        CHECK(s.kind == kShotPot && s.pocket >= 0);
+        CHECK(firstContact(balls, on, s.heading) == 1);
+        // The 1 hidden behind the 5 on the same line, no pot: a one-cushion kick that reaches the 1 first.
+        balls[0] = {0.2f, 0.8f};
+        balls[1] = {0.2f, -0.4f};
+        balls[5] = {0.2f, 0.2f};
+        on[5] = true;
+        CHECK(widestRun(balls, on, 1, 0).width == 0.0f);  // no straight line at all
+        s = chooseShot(balls, on, 1);
+        CHECK(s.kind == kShotKick);
+        CHECK(s.cushions == 1 && s.rail[0] >= 0 && onCushion(s.railAt[0], s.rail[0]));
+        CHECK(reaches(balls, on, s.heading, 1, 1));
+        CHECK(s.margin >= kKickMargin);
+        CHECK(s.power >= 2.6f && s.power <= 4.6f);
+        // the paths are clear of the 5 by a ball diameter
+        CHECK(segDist(balls[0], s.railAt[0], balls[5]) >= kBallD && segDist(s.railAt[0], balls[1], balls[5]) >= kBallD * 0.98f);
+        // The 1 boxed in by a ring of balls: nothing reaches it first, a soft safety straight at it.
+        XY ring[8] = {{0.075f, 0.0f}, {-0.075f, 0.0f}, {0.0f, 0.075f}, {0.0f, -0.075f},
+                      {0.053f, 0.053f}, {-0.053f, 0.053f}, {0.053f, -0.053f}, {-0.053f, -0.053f}};
+        for (int i = 0; i < 8; i++) {
+            balls[2 + i] = XY{balls[1].x + ring[i].x, balls[1].y + ring[i].y};
+            on[2 + i] = true;
+        }
+        s = chooseShot(balls, on, 1);
+        CHECK(s.kind == kShotSafety);
+        CHECK(s.blocker >= 2 && s.blocker <= 9);
+        CHECK(s.power >= 1.8f && s.power <= 2.6f);
+        CHECK(nearf(s.heading, headingFor(balls[1].x - balls[0].x, balls[1].y - balls[0].y), 1e-3f));
+        // A partly hidden 1 (a thin window past the 5) is still a straight shot when the window is wide
+        // enough; when it is narrower than kDirectWindow a kick comes first.
+        for (int i = 2; i < 10; i++) on[i] = false;
+        balls[0] = {0.0f, 0.8f};
+        balls[1] = {0.0f, -0.6f};
+        balls[5] = {0.05f, 0.1f};
+        on[5] = true;
+        Run w = widestRun(balls, on, 1, 0);
+        CHECK(w.width > 0.0f);
+        CHECK(firstContact(balls, on, w.heading) == 1);
+        s = chooseShot(balls, on, 1);
+        CHECK(s.kind == kShotPot || s.kind == kShotDirect || s.kind == kShotKick);
+        if (s.kind == kShotDirect) CHECK(s.margin * 2.0f >= kDirectWindow);
+        // Nothing to choose: cue ball off, target off.
+        on[0] = false;
+        CHECK(chooseShot(balls, on, 1).kind == kShotNone);
+        on[0] = true;
+        on[1] = false;
+        CHECK(chooseShot(balls, on, 1).kind == kShotNone);
+        CHECK(std::string(shotKindName(kShotKick)) == "one-cushion kick");
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);
