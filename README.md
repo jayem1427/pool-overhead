@@ -19,8 +19,11 @@ under LarpCity v1.3.0 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense ov
   own shot camera and comes back when that ends, and it turns off by itself if you walk away.
 - **Finding the table.** On the press, the plugin works out where the game camera's view meets the
   table surface and casts a ray straight down there. The object it hits gives the table's centre,
-  surface height and heading; balls are skipped. The camera goes above the centre, turned so the
-  rails are parallel to the screen, picking the landscape orientation that faces the way you look.
+  surface height and heading; balls are skipped. The camera goes above the middle of the table's top,
+  turned so the rails are parallel to the screen. It is always the same way round; `flip = 1` turns it
+  end for end.
+- **The game's own camera button.** In the pool game R3 is also the game's Change Camera button. For a
+  moment after the press, the plugin keeps its view in front of the game's.
 - **The lamp.** Tables have a lamp hanging over them, so the camera sits above it with a near clip
   plane that hides it.
 - **Only at a pool table.** Anywhere else R3 does nothing. The first time you try it over a table, it
@@ -47,6 +50,7 @@ Version 1.x ran on ViceHook instead; its last ViceHook version is the commit bef
 | `near_clip` | `1.4` | Nothing nearer the camera than this is drawn (hides the lamp) |
 | `table_drop` | `0.24` | How far the table surface is below the player's position |
 | `button` | `r3` | Which stick click toggles the view: `r3` or `l3` |
+| `flip` | `0` | `1` turns the view round, end for end |
 | `table_models` | `0x85D0327384C390FC` | Pool table models taken without measuring (64-bit model keys, comma-separated); `any` = any table |
 | `key` | `0` | Extra keyboard key as a virtual-key code (`0x43` = C), `0` = none |
 
@@ -62,6 +66,8 @@ VISE's offline host checks it loads without the game:
 
 - Camera angles in this game's script natives are radians, and `GET_FINAL_RENDERED_CAM_ROT(2)` gives
   pitch in x and yaw in z.
+- **Known issue:** if the table isn't fully in the game camera's view when you press R3, the view can
+  come out at an odd angle. Look at the table and press again.
 - Only tested on one table so far. If the view is off on another, `table_drop` and `height` are the
   settings to try first.
 
