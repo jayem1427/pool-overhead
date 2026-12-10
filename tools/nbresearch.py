@@ -17,7 +17,8 @@ Run with:  python -I tools\\nbresearch.py <command> ...
   events <game folder>
       The snapshots of one game, in order, with what the plugin saw at each.
 
-Nothing here has been run against a real dump yet (none existed when it was written).
+Run against a real dump (1.1.0): disasm stops at the first call/return/switch (their lengths are guesses);
+see docs\\game-notes.md.
 """
 import json
 import os

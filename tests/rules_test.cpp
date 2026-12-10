@@ -247,6 +247,34 @@ int main() {
         CHECK(onBed(spot.x, spot.y));
     }
 
+    // --- keeping the cue ball ---
+    {
+        Ruling legal;
+        legal.valid = true;
+        Ruling foul = legal;
+        foul.foul = true;
+        Ruling won = legal;
+        won.win = true;
+        Ruling invalid;
+        CHECK(keepCueAfter(legal, true));
+        CHECK(!keepCueAfter(legal, false));
+        CHECK(!keepCueAfter(foul, true));
+        CHECK(!keepCueAfter(won, true));
+        CHECK(!keepCueAfter(invalid, true));
+        XY rest{-0.3f, -0.8f};
+        CHECK(!cueMoved(rest, true, -0.3f, -0.8f));
+        CHECK(!cueMoved(rest, true, -0.305f, -0.8f));
+        CHECK(cueMoved(rest, true, 0.0f, 0.646f));
+        CHECK(cueMoved(rest, false, -0.3f, -0.8f));
+        CHECK(cueBack(rest, true, -0.301f, -0.8f));
+        CHECK(!cueBack(rest, true, -0.31f, -0.8f));
+        CHECK(!cueBack(rest, false, -0.3f, -0.8f));
+        XY others[2] = {{0.0f, 0.0f}, {-0.3f, -0.72f}};
+        CHECK(cueSpotFree(others, 2, rest));
+        CHECK(!cueSpotFree(others, 2, XY{-0.3f, -0.75f}));
+        CHECK(cueSpotFree(nullptr, 0, rest));
+    }
+
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

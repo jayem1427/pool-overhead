@@ -62,7 +62,8 @@ const PoolNative kPoolNatives[] = {
     {"STAT_POOL_GAME_ENDED", 0xC42F5B30F87E8D0Full, 0x04464590},
 };
 
-bool g_on, g_full;            // from the ini
+bool g_on, g_full, g_dumps;   // from the ini: research on; whole heap each time; the big dumps (off: only the probe lines)
+std::vector<uint32_t> g_probeCells;  // offsets into the script region whose words are logged around every shot
 int g_state;                  // 0 not checked, 1 layout matches, 2 off
 std::wstring g_dir;           // ...\nineball-research\game-NNN-...\ (with the last backslash)
 int g_game, g_seq;
@@ -321,6 +322,33 @@ void idle() {
     if (listStore(now) >= 0) g_progsBefore.swap(now);
 }
 
+// Targeted logging (research = 1, dumps = 0): the words at a few offsets of the script region,
+// written to vise.log as one line. Candidates for the pool script's own state (turn, ball in hand);
+// nothing is written to the game.
+void probe(const char* event, const char* facts) {
+    if (!g_on || g_dumps || g_probeCells.empty() || !ready()) return;
+    uintptr_t region = 0;
+    if (!rd(g_base + kRvaHeapB, &region, sizeof(region)) || !region) {
+        logf("probe %s: the script region pointer is not readable", event);
+        return;
+    }
+    char line[640];
+    int n = sprintf_s(line, "probe %s: region 0x%llX |", event, static_cast<unsigned long long>(region));
+    for (uint32_t off : g_probeCells) {
+        uint32_t w = 0;
+        if (n < static_cast<int>(sizeof(line)) - 60) {
+            if (readableFrom(region + off, 4) >= 4 && rd(region + off, &w, 4)) {
+                float f;
+                memcpy(&f, &w, 4);
+                n += sprintf_s(line + n, sizeof(line) - n, " +0x%X=%d(%g)", off, static_cast<int>(w), std::isfinite(f) && std::fabs(f) < 1e6f ? f : 0.0f);
+            } else {
+                n += sprintf_s(line + n, sizeof(line) - n, " +0x%X=unreadable", off);
+            }
+        }
+    }
+    logf("%s | %s", line, facts);
+}
+
 void close() {
     if (g_index) fclose(g_index);
     g_index = nullptr;
@@ -381,6 +409,11 @@ void snapshot(const char* event, const char* facts) {
 // A pool game was found: a folder for it, the threads, the programs, the first heap snapshot.
 void gameFound(int simId, uintptr_t simPtr, const char* facts) {
     if (!ready()) return;
+    if (!g_dumps) {
+        logf("research: game found (sim %d); probe lines only (dumps = 0), %d cell(s)", simId, static_cast<int>(g_probeCells.size()));
+        probe("found", facts);
+        return;
+    }
     close();
     ULONGLONG t0 = GetTickCount64();
     std::wstring root = pluginDir() + L"..\\nineball-research\\";
@@ -447,6 +480,10 @@ void gameFound(int simId, uintptr_t simPtr, const char* facts) {
 }
 
 void event(const char* name, const char* facts) {
+    if (!g_dumps) {
+        if (ready()) probe(name, facts);
+        return;
+    }
     if (!g_index) return;
     // Not more often than every 300 ms, and not more than 400 in a game.
     if (g_seq >= 400 || GetTickCount64() - g_lastSnap < 300) {
@@ -457,6 +494,10 @@ void event(const char* name, const char* facts) {
 }
 
 void gameEnded(const char* facts) {
+    if (!g_dumps) {
+        if (ready()) probe("end", facts);
+        return;
+    }
     if (!g_index) return;
     snapshot("end", facts);
     dumpThreads("end");

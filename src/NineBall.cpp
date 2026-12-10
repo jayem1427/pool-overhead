@@ -53,7 +53,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.1.0";
+constexpr char kVersion[] = "1.2.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -85,6 +85,10 @@ float g_tableDist = 4.0f;
 bool g_randomRack = true, g_swap89 = false, g_hud = true;
 int g_restMs = 800;
 bool g_log8 = true, g_logThreads = true, g_verbose = true;
+enum HudStyle { kHudLog, kHudHint, kHudPrompt };
+HudStyle g_hudStyle = kHudPrompt;
+float g_hudSeconds = 3.5f;
+bool g_enforce = true;  // put the cue ball back where it stopped after a legal shot (see enforceCue)
 
 std::wstring pluginDir() {
     wchar_t p[MAX_PATH];
@@ -128,7 +132,8 @@ bool usableKey(int vk) {
     return true;
 }
 
-bool g_researchWanted, g_researchFull;
+bool g_researchWanted, g_researchFull, g_researchDumps;
+std::vector<uint32_t> g_probeList;
 
 void loadSettings() {
     std::wstring ini = pluginDir() + L"NineBall.ini";
@@ -146,12 +151,28 @@ void loadSettings() {
     g_randomRack = iniInt(ini, L"nineball", L"random_rack", 1) != 0;
     g_swap89 = iniInt(ini, L"nineball", L"swap_8_and_9", 0) != 0;
     g_hud = iniInt(ini, L"nineball", L"hud", 1) != 0;
+    std::wstring style = iniStr(ini, L"nineball", L"hud_style", L"prompt");
+    g_hudStyle = _wcsicmp(style.c_str(), L"hint") == 0 ? kHudHint : _wcsicmp(style.c_str(), L"log") == 0 ? kHudLog : kHudPrompt;
+    g_hudSeconds = std::clamp(iniFloat(ini, L"nineball", L"hud_seconds", 3.5f), 1.5f, 8.0f);
+    g_enforce = iniInt(ini, L"nineball", L"enforce", 1) != 0;
     g_restMs = std::clamp(iniInt(ini, L"nineball", L"rest_ms", 800), 300, 5000);
     g_log8 = iniInt(ini, L"debug", L"log_8ball_shots", 1) != 0;
     g_logThreads = iniInt(ini, L"debug", L"log_script_threads", 1) != 0;
     g_verbose = iniInt(ini, L"debug", L"verbose", 1) != 0;
     g_researchWanted = iniInt(ini, L"research", L"research", 0) != 0;
     g_researchFull = iniInt(ini, L"research", L"full_heap_every_snapshot", 0) != 0;
+    g_researchDumps = iniInt(ini, L"research", L"dumps", 0) != 0;
+    // probe_cells: offsets (hex or decimal) into the script region, comma separated.
+    g_probeList.clear();
+    std::wstring cells = iniStr(ini, L"research", L"probe_cells", L"0x4415F0,0x5972C4,0x512EA0,0x54415C");
+    for (size_t at = 0; at < cells.size() && g_probeList.size() < 24;) {
+        size_t end = cells.find(L',', at);
+        if (end == std::wstring::npos) end = cells.size();
+        wchar_t* stop = nullptr;
+        unsigned long v = wcstoul(cells.substr(at, end - at).c_str(), &stop, 0);
+        if (stop && stop != cells.c_str() && v < 0x1000000ul && (v & 3) == 0) g_probeList.push_back(static_cast<uint32_t>(v));
+        at = end + 1;
+    }
 }
 
 // ---- the pad: DualSense from its HID reports, an Xbox pad through XInput ---------------------------
@@ -592,9 +613,10 @@ bool nativePocket(int sim, int pocket, float out[3]) {
 
 // MISC::_SET_POOL_BALL_POSITION(sim, ball, x and y packed in one cell): world x and y. For an object
 // ball the game takes the place as it is; outside the bed it takes the ball out of play.
-// Never called for the cue ball (slot 0) or a slot outside 1..15.
+// Called for slots 1..15 (the rack) and, from enforceCue only, for slot 0 (the cue ball; the handler
+// looks the slot up like any other and the next reading must show the ball there).
 bool nativeSetBall(int sim, int slot, float wx, float wy) {
-    if (sim < 0 || slot < 1 || slot >= nb::kBalls || !std::isfinite(wx) || !std::isfinite(wy)) return false;
+    if (sim < 0 || slot < 0 || slot >= nb::kBalls || !std::isfinite(wx) || !std::isfinite(wy)) return false;
     return g_inv.invoke_void(N::MISC::_SET_POOL_BALL_POSITION, static_cast<int32_t>(sim), static_cast<int32_t>(slot),
                              vise::game::detail::pack_f32_pair(wx, wy));
 }
@@ -618,19 +640,8 @@ bool playerPos(Vec3& p) {
 uint64_t g_hintHash;
 int g_hintState;  // 0 not looked up, 1 there, 2 not there
 
-void hint(const char* titleIn, const char* bodyIn, float seconds) {
-    logf("hud: [%s] %s", titleIn, bodyIn);
-    // The text is kept alive here in case the hint box reads it after the call returns.
-    static std::string kept[16];
-    static int keptAt;
-    std::string& t = kept[keptAt];
-    std::string& b = kept[keptAt + 1];
-    keptAt = (keptAt + 2) % 16;
-    t = titleIn;
-    b = bodyIn;
-    const char* title = t.c_str();
-    const char* body = b.c_str();
-    if (!g_hud) return;
+// The game's hint box shows a large panel with a picture; kept as hud_style = hint.
+void hintBox(const char* title, const char* body, float seconds) {
     if (g_hintState == 0) {
         g_hintState = g_host.resolve_native_name("VISE::_SHOW_HINT", &g_hintHash) == VISE_OK && g_hintHash ? 1 : 2;
         if (g_hintState == 2) logf("hud: VISE::_SHOW_HINT is not offered by this VISE: nothing is shown on screen, see this log");
@@ -648,6 +659,93 @@ void hint(const char* titleIn, const char* bodyIn, float seconds) {
     int id = nc.return_i32();
     if (id == 0) logf("hud: the game made no hint (id 0)");
     else if (g_verbose) logf("hud: hint id %d", id);
+}
+
+// A one-line note: the game's interaction prompt (the small line near the bottom of the screen, the
+// recipe of VISE's own prompt_helpers.luau): PLAYER::_REGISTER_STANDALONE_INTERACTION on the player with
+// the plain press definition, VISE::_SET_INTERACTION_PROMPT_TEXT for the words, _GRANT_INTERACTION to show
+// it, and _UNREGISTER_STANDALONE_INTERACTION when the time is up. No picture. Its button does nothing.
+constexpr int32_t kPromptDefinition = static_cast<int32_t>(0x86466347u);
+int g_promptId;
+ULONGLONG g_promptUntil;
+uint64_t g_promptSetText;
+int g_promptState, g_promptFails;  // 0 not looked up, 1 there, 2 not usable
+std::string g_promptKept[4];
+int g_promptKeptAt;
+
+void promptRemove() {
+    if (!g_promptId) return;
+    (void)g_inv.invoke_void(N::PLAYER::_UNREGISTER_STANDALONE_INTERACTION, g_promptId);
+    g_promptId = 0;
+}
+
+bool promptShow(const char* text, float seconds, ULONGLONG now) {
+    if (g_promptState == 0)
+        g_promptState = g_host.resolve_native_name("VISE::_SET_INTERACTION_PROMPT_TEXT", &g_promptSetText) == VISE_OK && g_promptSetText ? 1 : 2;
+    if (g_promptState != 1) return false;
+    promptRemove();
+    auto me = g_inv.try_call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
+    if (!me.has_value() || !me->valid()) return false;
+    vise::NativeCall reg;
+    reg.push_i32(kPromptDefinition);
+    reg.push_vec3(Vec3{0.0f, 0.0f, 0.0f});
+    reg.push_handle(*me);
+    reg.push_vec3(Vec3{0.0f, 0.0f, 0.0f});
+    reg.push_bool(true);
+    reg.push_bool(false);
+    reg.push_i32(0);
+    reg.push_bool(false);
+    if (!g_inv.call_raw(N::PLAYER::_REGISTER_STANDALONE_INTERACTION, reg)) return false;
+    int id = reg.return_i32();
+    if (id == 0) return false;
+    std::string& kept = g_promptKept[g_promptKeptAt];
+    g_promptKeptAt = (g_promptKeptAt + 1) % 4;
+    kept = text;  // a NUL-ended copy that stays alive after the call
+    vise::NativeCall st;
+    st.push_i32(id);
+    st.push_u64(reinterpret_cast<uintptr_t>(kept.c_str()));
+    bool textOk = g_inv.call_raw(g_promptSetText, st);
+    bool granted = g_inv.invoke_void(N::PLAYER::_GRANT_INTERACTION, id);
+    g_promptId = id;
+    g_promptUntil = now + static_cast<ULONGLONG>(seconds * 1000.0f);
+    if (!granted || !textOk) {
+        logf("hud: prompt %d: %s", id, !granted ? "the grant failed" : "the text could not be set");
+        promptRemove();
+        return false;
+    }
+    if (g_verbose) logf("hud: prompt %d for %.1f s", id, seconds);
+    return true;
+}
+
+// Each script tick: take the note down when its time is up.
+void hudTick(ULONGLONG now) {
+    if (g_promptId && now >= g_promptUntil) promptRemove();
+}
+
+void hint(const char* titleIn, const char* bodyIn, float seconds) {
+    logf("hud: [%s] %s", titleIn, bodyIn);
+    if (!g_hud || g_hudStyle == kHudLog) return;
+    if (g_hudStyle == kHudHint) {
+        // The text is kept alive here in case the hint box reads it after the call returns.
+        static std::string kept[16];
+        static int keptAt;
+        std::string& t = kept[keptAt];
+        std::string& b = kept[keptAt + 1];
+        keptAt = (keptAt + 2) % 16;
+        t = titleIn;
+        b = bodyIn;
+        hintBox(t.c_str(), b.c_str(), seconds);
+        return;
+    }
+    if (g_promptState == 2 || g_promptFails >= 3) return;
+    char line[100];
+    _snprintf_s(line, _TRUNCATE, "%s: %s", titleIn, bodyIn);
+    if (!promptShow(line, std::min(seconds, g_hudSeconds), GetTickCount64())) {
+        if (++g_promptFails >= 3) logf("hud: the prompt line failed 3 times: nothing more is shown on screen, see this log (hud_style = hint brings the hint box back)");
+        else logf("hud: the prompt line could not be shown (%d)", g_promptFails);
+    } else {
+        g_promptFails = 0;
+    }
 }
 
 // The scripts that started since the last look: one of them is the pool game's.
@@ -946,7 +1044,25 @@ float pocketCheck(const SimRef& sim, const Snap& s) {
     return worst;
 }
 
+// Targeted logging of the candidate cells (research = 1, dumps = 0): a line in vise.log.
+void probeAt(const char* event, const Snap& s) {
+    if (g_researchWanted && !g_researchDumps) research::probe(event, facts(s));
+}
+
+// Keeping the cue ball where a legal shot left it (enforce = 1). The game's 8-ball script moves it
+// between shots; the 9-ball ruling says whether that is wanted.
+struct CueKeep {
+    bool armed = false, pending = false;
+    nb::XY rest;
+    int tries = 0;
+    ULONGLONG at = 0;
+};
+CueKeep g_keep;
+int g_keepFails;       // restores that did not hold in this game
+bool g_keepOff;        // stood down for this game
+
 void resetShotTracking() {
+    g_keep = CueKeep{};
     g_inShot = false;
     g_shotMoved = false;
     g_prevValid = false;
@@ -1131,6 +1247,7 @@ ShotEvent trackShot(const Snap& s, ULONGLONG now) {
         g_shots++;
         g_sawShot = true;
         logf("shot %d: hit (frame counter %d -> %d): power %.3f, heading %.3f", g_shots, g_prev.frame, s.frame, s.power, s.heading);
+        probeAt("shot_start", s);
         return kStarted;
     }
     if (hit && now - g_shotStart > 500) logf("shot %d: another hit while the balls were still moving (frame %d -> %d)", g_shots, g_prev.frame, s.frame);
@@ -1213,6 +1330,13 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
          g_ruled, g_shots, r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL, keeps the table" : "LEGAL, turn passes", r.lowest,
          r.firstRole, r.nPocketed ? down : "none", r.scratch, r.noHit, r.wrongBall, r.noRail, r.nineDown, r.nextLowest);
 
+    g_keep = CueKeep{};
+    if (g_enforce && !g_keepOff && nb::keepCueAfter(r, s.b[0].on)) {
+        g_keep.armed = true;
+        g_keep.rest = nb::XY{s.b[0].x, s.b[0].y};
+        logf("enforce: legal shot: the cue ball is to stay at (%+.3f,%+.3f) if the game moves it", g_keep.rest.x, g_keep.rest.y);
+    }
+    probeAt("ruling", s);
     char body[300];
     if (r.win) {
         g_phase = kOver9;
@@ -1344,6 +1468,8 @@ void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
     g_sawShot = false;
     g_leftRack = false;
     g_ruled = 0;
+    g_keepFails = 0;
+    g_keepOff = false;
     g_reracks = 0;
     g_reparks = 0;
     g_verify = false;
@@ -1403,13 +1529,63 @@ bool newRack(const Snap& s, ULONGLONG now) {
     return true;
 }
 
+// After a legal shot, put the cue ball back where it stopped if the game moved it (its 8-ball script
+// gives ball in hand by its own rules). Slot 0 is set with the game's own MISC::_SET_POOL_BALL_POSITION;
+// the next reading must show it there, or the plugin stands down for the rest of the game.
+void enforceCue(const Snap& s, ULONGLONG now) {
+    if (!g_enforce || g_keepOff || !g_keep.armed || g_inShot) return;
+    const Ball& c = s.b[0];
+    if (g_keep.pending) {
+        if (now - g_keep.at < 40) return;
+        g_keep.pending = false;
+        if (nb::cueBack(g_keep.rest, c.on, c.x, c.y)) {
+            g_keepFails = 0;
+            logf("enforce: the cue ball is back at (%+.3f,%+.3f)", c.x, c.y);
+            probeAt("cue_restored", s);
+            return;
+        }
+        logf("enforce: the cue ball did not stay: it is at (%+.3f,%+.3f) %s", c.x, c.y, c.on ? "on" : "off");
+        if (++g_keepFails >= 2) {
+            g_keepOff = true;
+            logf("enforce: the game does not take the cue ball back: off for the rest of this game");
+            return;
+        }
+    }
+    if (!nb::cueMoved(g_keep.rest, c.on, c.x, c.y)) return;
+    if (g_keep.tries >= 3) return;
+    nb::XY others[nb::kBalls];
+    int m = 0;
+    for (int i = 1; i < nb::kBalls; i++)
+        if (s.b[i].on) others[m++] = nb::XY{s.b[i].x, s.b[i].y};
+    if (!nb::cueSpotFree(others, m, g_keep.rest)) {
+        logf("enforce: a ball stands where the cue ball stopped: left to the game");
+        g_keep.armed = false;
+        return;
+    }
+    g_keep.tries++;
+    float wx, wy;
+    toWorld(s, g_keep.rest.x, g_keep.rest.y, wx, wy);
+    logf("enforce: the game moved the cue ball to (%+.3f,%+.3f) %s after a legal shot: putting it back at (%+.3f,%+.3f) (try %d)", c.x, c.y,
+         c.on ? "on" : "off", g_keep.rest.x, g_keep.rest.y, g_keep.tries);
+    probeAt("cue_moved", s);
+    if (nativeSetBall(g_sim.id, 0, wx, wy)) {
+        g_keep.pending = true;
+        g_keep.at = now;
+    } else {
+        logf("enforce: the call failed: off for the rest of this game");
+        g_keepOff = true;
+    }
+}
+
 void play9Tick(const Snap& s, ShotEvent ev, ULONGLONG now) {
+    if (ev == kStarted) g_keep = CueKeep{};
     if (ev == kEnded) {
         shotEnded(s, now);
         return;
     }
     if (g_inShot) return;
     if (newRack(s, now)) return;
+    enforceCue(s, now);
     // The balls taken out of play must stay out.
     bool back = false;
     for (int slot = 10; slot < nb::kBalls; slot++) back = back || s.b[slot].on;
@@ -1544,6 +1720,7 @@ void nativeOnlyTick() {
 void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
     ULONGLONG now = GetTickCount64();
+    hudTick(now);
     if (g_phase == kIdle) {
         if (now < g_nextScan) return;
         g_nextScan = now + 250;
@@ -1580,12 +1757,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     loadSettings();
     research::g_on = g_researchWanted;
     research::g_full = g_researchFull;
+    research::g_dumps = g_researchDumps;
+    research::g_probeCells = g_probeList;
     if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d, research %d",
+    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s, %.1f s), enforce %d, research %d%s",
          kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
-         g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud, g_researchWanted);
+         g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud, g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : "log", g_hudSeconds, g_enforce, g_researchWanted,
+         g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "");
     return VISE_OK;
 }
 

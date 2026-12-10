@@ -248,4 +248,36 @@ inline bool findSpot(const XY* others, int n, XY& out) {
     return false;
 }
 
+// ---- keeping the cue ball where it stopped -----------------------------------------------------------
+// The game's own 8-ball script moves the cue ball between shots (it gives ball in hand by its rules).
+// After a shot the 9-ball ruling calls legal, the plugin puts the cue ball back where it stopped.
+
+// Whether a ruling wants the cue ball to stay where the shot left it: a legal shot that did not win
+// and left the cue ball on the bed. A foul (a scratch too) leaves the placing to the game.
+inline bool keepCueAfter(const Ruling& r, bool cueOn) {
+    return r.valid && !r.foul && !r.win && cueOn;
+}
+
+// The game moved the cue ball away from where the shot left it (or took it off the bed).
+inline bool cueMoved(const XY& rest, bool cueOn, float x, float y, float minDist = 0.02f) {
+    if (!cueOn) return true;
+    float dx = x - rest.x, dy = y - rest.y;
+    return dx * dx + dy * dy >= minDist * minDist;
+}
+
+// The cue ball is back at the place the plugin put it (within a few millimetres).
+inline bool cueBack(const XY& rest, bool cueOn, float x, float y) {
+    return cueOn && !cueMoved(rest, true, x, y, 0.005f);
+}
+
+// The place is free of the other balls on the bed.
+inline bool cueSpotFree(const XY* others, int n, const XY& spot) {
+    const float clear = kBallD * 0.98f;
+    for (int i = 0; i < n; i++) {
+        float dx = others[i].x - spot.x, dy = others[i].y - spot.y;
+        if (dx * dx + dy * dy < clear * clear) return false;
+    }
+    return true;
+}
+
 }  // namespace nb

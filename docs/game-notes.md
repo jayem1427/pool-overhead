@@ -114,10 +114,52 @@ by an interpreter; script objects live in a garbage-collected heap; a few thread
   tables are expected to hold the natives' hashes or handler addresses, which is how research mode
   recognises the pool game's programs.
 
+## What the 1.1.0 dumps showed (one 9-ball game, 15 shots, offline analysis)
+
+- **Programs.** `prog_<hash>_obj.bin` is the program object; `+0xE8` is the code base (object + 0x180),
+  `+0xF0` the end of the code, `+0x148` / `+0x144` a table of 24-byte entries `{object pointer, u64
+  with the program hash in the low half, ...}` (other programs it refers to; e.g. 9866AF61 lists 48391B87,
+  B407AF85, ...). Tables follow the code (for 9866AF61 at object + 0xF990). The `_code.bin` files run to
+  the end of the memory region, so most of each file is not code.
+- **The opcode table does not decode cleanly.** `nbresearch.py disasm` starts plausibly (runs of the same
+  handler with operands stepping by 8 look like frame-local accesses) but stops at the first call, return or
+  switch: after 0x130, 0xFD, 0x224 and 0x14DB bytes in the four programs, because the lengths of the
+  20 "flow" handlers are guesses. It cannot be used to find the pool script until those lengths are known.
+- **The pool program was not identified.** None of the 4 programs behind the 5 running threads (5B5EEFFE,
+  71BD9CF7, DA956BAB, 9866AF61), nor the 14 others in the store, holds any of the 10 pool native
+  hashes (searched as 8 bytes and as either half, in every dump). Natives are therefore not called by hash
+  from the parts of the programs that were dumped: the native tables are elsewhere or in another form.
+  No new program or thread appeared with the pool game, so the pool game may be a part of a program that
+  was already running (one of the five threads) rather than a script of its own.
+- **Heap.** The two region pointers (RVA `0xABCE178`, `0xABCE1E8`) held the same address, so "heap A" and
+  "heap B" are the same memory: offsets `A+x` and `B+x` are into one 16 MB region (only 0xFB0000 of it
+  readable). Whether its address is the same from run to run is not known.
+- **Candidate cells** (offsets into that region, 30 snapshots, 6 of them "the game moved the cue ball"):
+  `+0x4415F0` rose 0 to 5 at 5 of the 6 cue-ball moves and changed at no other snapshot (looks like a count
+  of ball-in-hand placements; unchanged at the move that put the ball at (-0.494, +0.984)); `+0x5972C4` rose
+  with every shot (0 to 22: a shot or frame count); `+0x512EA0`, `+0x54415C`, `+0x507F78`, `+0x3A8F74`
+  toggled 0/1 or 0/2 at the cue-ball moves and at other snapshots too (turn or phase flags). Thousands of other cells change
+  between shots (animation, UI), the snapshots are taken at moments chosen by the plugin and not by the
+  script, and no pointer chain from a thread to any of them is known: so none of them is written. 1.2.0
+  logs them (probe lines) around every shot to see whether they follow the game's turn.
+- **The game's rulings.** Its own 8-ball logic moved the cue ball to the head spot (0, +0.646) or to a place
+  behind the head string after shots that the 9-ball referee called legal (shots 4, 9, 13, 16, 19, 24 of the
+  game), and after the referee's fouls too.
+
+## Written by the plugin (1.2.0)
+
+- `MISC::_SET_POOL_BALL_POSITION` on slot 0, only to put the cue ball back where a legal shot left it
+  (`enforce = 1`). The handler looks the slot up like any other and was documented with "no check on slot", but the
+  cue ball was never set by a plugin before: the next reading must show it in place (within 5 mm), else the
+  plugin stops for the game. Not yet seen in the game.
+- The small line on screen: `PLAYER::_REGISTER_STANDALONE_INTERACTION` (definition `0x86466347`, the player,
+  zero vectors, offset flag on), `VISE::_SET_INTERACTION_PROMPT_TEXT`, `PLAYER::_GRANT_INTERACTION`,
+  `PLAYER::_UNREGISTER_STANDALONE_INTERACTION` after `hud_seconds`. This build has no text drawing, subtitle or
+  help-text natives that a plugin can call safely; VISE's `vise.ui.on_hud` is Luau only.
+
 ## Not known
 
-- Which program is the pool game, where its variables are, and what they mean: research mode
-  (`research = 1`) writes the files to find out; `tools\nbresearch.py` reads them.
+- Which program is the pool game, where its variables are, and what they mean (see above: not found).
 - Whether the bytecode of a program is one block starting at `+0xE8`, and how long it is: the
   dump takes everything up to the end of the memory region (at most 4 MB).
 - The scripts on disk could not be read (the archive is not in a readable form).

@@ -5,11 +5,12 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.1.0).** In the first in-game test (1.0.0) the 9-ball rack and the reading of shots
-worked. The game's own 8-ball rules still run under a 9-ball game: the plugin calls each shot by
-the 9-ball rules but cannot yet change whose turn it is or what the game does about fouls. 1.1.0
-has a new picker, fixed shot detection, and a research mode that collects what is needed to take
-the rules over. None of the 1.1.0 changes has been played yet. See [Known limits](#known-limits).
+**Status (1.2.0).** 1.1.0 was played once: the picker, the 9-ball rack and the referee worked, but
+the game's own 8-ball script kept running underneath (it moved the cue ball to the head spot between
+shots, after shots the referee called legal). 1.2.0 puts the cue ball back where it stopped after a
+legal shot (`enforce = 1`), shows the calls as one small line instead of the hint box, and replaces
+the big research dumps with a few log lines per shot. None of the 1.2.0 changes has been played yet.
+The game's turns and win condition are still its 8-ball ones, see [Known limits](#known-limits).
 
 ## What it does
 
@@ -21,7 +22,8 @@ the rules over. None of the 1.1.0 changes has been played yet. See [Known limits
   the 9 in the middle, the others in a random order. The balls 10 to 15 are taken off the table.
   Picking 8-ball again before the break puts the game's own rack back.
 - **The referee.** After every shot the plugin reads the game's own record of it and calls it by
-  the WPA 9-ball rules, in one short line in the hint box and in full in `vise.log`:
+  the WPA 9-ball rules, in one short line on screen (a small prompt line for a few seconds) and in
+  full in `vise.log`:
   - the lowest ball on the table must be the first ball the cue ball hits;
   - after that hit, a ball must go down or some ball must touch a cushion;
   - the cue ball must not go down;
@@ -45,7 +47,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 
 1. Install [VISE](https://github.com/letilav0/VISE/releases) beside your runner's exe (for larp, `bin\`).
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
-3. Start the game. `vise.log` shows `NineBall: 1.1.0 loaded: ...` once it's in.
+3. Start the game. `vise.log` shows `NineBall: 1.2.0 loaded: ...` once it's in.
 
 ## Settings (`NineBall.ini`)
 
@@ -59,18 +61,37 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `random_rack` | `1` | `0` = the balls 2 to 8 always in the same places |
 | `nineball` | `swap_8_and_9` | `0` | Workaround: the black 8-ball plays the 9, the striped 9 plays the 8 (see below) |
 | `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only |
+| `nineball` | `hud_style` | `prompt` | `prompt` = the game's small prompt line (no picture), `hint` = the old hint box, `log` = `vise.log` only |
+| `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
+| `nineball` | `enforce` | `1` | After a legal 9-ball shot, put the cue ball back where it stopped if the game moved it (below) |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
-| `research` | `research` | `0` | `1` = research mode (below) |
+| `research` | `research` | `0` | `1` = research mode (below): a few `probe` lines per shot |
+| `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
+| `research` | `probe_cells` | `0x4415F0,...` | Offsets into the script region whose words the probe lines show |
 | `research` | `full_heap_every_snapshot` | `0` | `1` = 18 MB per snapshot instead of only the changes |
 | `debug` | `log_8ball_shots` | `1` | Also log every shot of 8-ball games (nothing is changed) |
 | `debug` | `log_script_threads` | `1` | Log the name hashes of scripts that started with the pool game |
 | `debug` | `verbose` | `1` | Log every ball placed and every event of every shot |
+
+- **The cue ball stays.** After a shot the referee calls legal (not a foul, not the winning 9), if
+  the game's 8-ball script then moves the cue ball (to the head spot, behind the head string), the
+  plugin puts it back where it stopped with the game's own `MISC::_SET_POOL_BALL_POSITION` on
+  slot 0, at most 3 times per shot, and only if no ball stands there. The next reading must show
+  the ball there; twice in a game it does not and the plugin stops trying for that game
+  (`enforce:` lines in `vise.log`). After a foul the game places the cue ball as it always does,
+  which is close enough to ball in hand behind the string. Switch off with `enforce = 0`.
 
 ## Known limits
 
 The plugin controls where the balls stand and reads what happened. It does not yet control the
 game's pool script, which still plays 8-ball underneath. So:
 
+- **The game's script was not found in 1.1.0's dumps.** Turns, fouls and ball in hand are still
+  the game's; only the cue ball position is corrected (above). No game memory is written.
+- **The small line is a prompt.** It uses the game's interaction prompt (the recipe of VISE's own
+  `prompt_helpers.luau`), which this build can show without a picture; it carries the button glyph
+  of a press prompt that does nothing. Not yet seen in the game; if it does not show, `hud_style = hint`
+  brings the old box back. This build has no per-frame text drawing or subtitle natives.
 - **Turns, fouls and ball in hand are the game's, not 9-ball's.** The game decides who shoots next
   and when the cue ball may be placed, by its 8-ball rules. The plugin announces the 9-ball call.
   In the first test the game put the cue ball back on the head spot after a break that pocketed
@@ -94,34 +115,27 @@ game's pool script, which still plays 8-ball underneath. So:
   alone and plays 8-ball.
 
 It never writes to the game's memory. It reads it (after checking the build), and changes ball
-positions only through the game's own `MISC::_SET_POOL_BALL_POSITION`, never the cue ball.
+positions only through the game's own `MISC::_SET_POOL_BALL_POSITION` (the cue ball only to put it
+back after a legal shot).
 [docs/game-notes.md](docs/game-notes.md) has the details.
 
 ## Research mode
 
-`research = 1` makes the plugin write, for every pool game, a folder
-`nineball-research\game-<date>-<time>\` beside VISE's `plugins\` folder. It only reads.
+`research = 1` is read-only. By default (`dumps = 0`) it adds **probe lines** to `vise.log`: the
+words at the offsets in `probe_cells` (into the script region at image RVA `0xABCE1E8`) at the start
+of each shot, at its ruling, when the game moves the cue ball and at the end:
 
-- `index.txt`: the script threads, the script programs that are loaded and which of them mention
-  the pool natives, every file written and the address it came from, and every snapshot with what
-  the plugin saw at that moment (shot number, balls on the table, aiming flag, cue ball).
-- `prog_<hash>_obj.bin`, `prog_<hash>_code.bin`, `prog_<hash>_at<offset>.bin`: the program object,
-  its bytecode, and what the object points to, for the programs that mention pool natives (and
-  the object and bytecode of every thread's program and of up to 12 programs that were loaded
-  with the pool game).
-- `thread_<id>_<hash>_found.bin` / `_end.bin` (+ `_ctx.bin`): the thread objects.
-- `001_found_heap.bin`: the script heap (2 MB + 16 MB) when the game was found.
-- `NNN_<event>_diff.txt`: the heap cells that changed since the snapshot before. Events:
-  `shot_end`, `aiming_on` / `aiming_off`, `cue_on` / `cue_off`, `cue_ball_moved` (the game put the
-  cue ball somewhere), `new_rack`, `end`.
+```
+NineBall: probe shot_start: region 0x2836B0000 | +0x4415F0=3(4.2e-45) +0x5972C4=9(...) ... | <table state>
+```
 
-The game stops for up to about six seconds when a pool game is found and for a moment at each
-snapshot. Expect 20 to 60 MB per game.
+The default cells are candidates from the 1.1.0 dumps (see `docs\game-notes.md`): `+0x4415F0` rose by
+one at each of five of six "the game moved the cue ball" events and changed at no other event.
 
-`python -I tools\nbresearch.py events <folder>` lists a game's snapshots, `cells <folder>` lists
-the heap cells that changed only a few times (the script's own state is among them), and
-`disasm <prog_..._code.bin>` lists bytecode. The opcode table (`tools\opcodes.json`) was worked
-out from the game's interpreter without a real dump to check it against; opcodes have no names yet.
+`dumps = 1` brings back the 1.1.0 files in `nineball-research\game-<date>-<time>\` (20 to 60 MB a
+game, the game stops for a moment at each snapshot): `index.txt`, the script threads and programs,
+`001_found_heap.bin`, `NNN_<event>_diff.txt`. `python -I tools\nbresearch.py events|cells <folder>`
+and `disasm <prog_..._code.bin>` read them; the analysis is in `docs\game-notes.md`.
 
 ## Build
 
