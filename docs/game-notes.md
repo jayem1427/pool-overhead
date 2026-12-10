@@ -18,7 +18,7 @@ All look the simulation up by id and do nothing if there is no such id.
 | `MISC::_PLACE_POOL_BALLS` | (i32 sim, bool fromObjects) | false = the built-in triangle rack |
 | `MISC::_SET_POOL_BALL_POSITION` | (i32 sim, i32 slot, x and y as two floats in one cell) | world x, y. No check on slot. Object balls are placed as given; velocity zeroed; outside the bed (\|x\| >= 0.683 or \|y\| >= 1.293 in table coordinates) the ball goes to z -0.1835 and is flagged off the table |
 | `MISC::_GET_POCKET_POSITION_ON_POOL_TABLE` | (i32 sim, i32 pocket 0..5, out) -> bool | out: 4 floats, 16-byte aligned, world. False for an unknown sim: a safe "does this sim exist" probe |
-| `MISC::_HIT_POOL_CUE_BALL` | (i32 sim, f32, f32, two floats in one cell, ped) | sets the hit flag, frame counter to 0 |
+| `MISC::_HIT_POOL_CUE_BALL` | (i32 sim, f32 heading, f32 power, strike offset x/y in one cell, ped) | handler RVA `0x3E891B0` -> `0x3EAEA90` -> `0x39084A0`: stores power at `+0xBD0A0`, heading at `+0xBD0A4`, offset times a constant at `+0xBD090`, sets hit pending `+0xBD0DD`, clears the 16 shot records, frame counter to 0. The ped only sets a flag byte (0 for a null handle) passed on to `0x39085D0` |
 | `MISC::_GET_BALLS_HIT_FIRST_BY_BALL` | third argument is a script array it reallocates | never call from a plugin |
 
 The plugin calls only `_GET_POCKET_POSITION_ON_POOL_TABLE`, `_SET_POOL_BALL_POSITION` (slots 1..15
@@ -146,16 +146,77 @@ by an interpreter; script objects live in a garbage-collected heap; a few thread
   behind the head string after shots that the 9-ball referee called legal (shots 4, 9, 13, 16, 19, 24 of the
   game), and after the referee's fouls too.
 
-## Written by the plugin (1.2.0)
+## Written by the plugin (1.2.0, 1.3.0)
 
 - `MISC::_SET_POOL_BALL_POSITION` on slot 0, only to put the cue ball back where a legal shot left it
   (`enforce = 1`). The handler looks the slot up like any other and was documented with "no check on slot", but the
   cue ball was never set by a plugin before: the next reading must show it in place (within 5 mm), else the
-  plugin stops for the game. Not yet seen in the game.
+  plugin stops for the game. Seen working in 1.2.1 after shots 1, 4, 9 and 11.
+- `MISC::_HIT_POOL_CUE_BALL` (1.3.0, `ai_nine = 1`): on the tick the plugin first sees a hit by the
+  computer (frame counter 1 to 3, no object ball moved yet, cue ball within 0.3 m of where it stood) whose
+  line does not reach the lowest ball first: `_SET_POOL_BALL_POSITION(sim, 0, start)` then
+  `_HIT_POOL_CUE_BALL(sim, heading, power, 0/0, null ped)`. The next reading must show that heading and
+  power, or after two misses it stops for the game. Not yet seen in the game.
 - The small line on screen: `PLAYER::_REGISTER_STANDALONE_INTERACTION` (definition `0x86466347`, the player,
   zero vectors, offset flag on), `VISE::_SET_INTERACTION_PROMPT_TEXT`, `PLAYER::_GRANT_INTERACTION`,
   `PLAYER::_UNREGISTER_STANDALONE_INTERACTION` after `hud_seconds`. This build has no text drawing, subtitle or
   help-text natives that a plugin can call safely; VISE's `vise.ui.on_hud` is Luau only.
+
+## Seen in the game (second test, 1.2.1; log and a 10 fps screen recording)
+
+One 9-ball game of 15 shots against the computer, then the game ended its simulation.
+
+| Shot | By | 9-ball call | The game (screen) | Cue ball after |
+|---|---|---|---|---|
+| 1 break | you | legal, nothing down | "STRIPE OFF TABLE" (red tag), then "Wait your turn" | game moved it to (+0.21,+0.87); plugin put it back |
+| 2 | opponent | foul (hit the 6) | "Solid pocketed" feed, "STRIPES ASSIGNED" (you are stripes) | stays |
+| 3 | opponent | foul (hit the 7) | nothing; then "Take your shot" | stays |
+| 4 | you | legal, 1 down | "SOLID POCKETED", "SOLID HIT FIRST" (red tags) | head spot; plugin put it back |
+| 5 | opponent | legal | | stays |
+| 6 | you | foul (hit the 4) | "SOLID POCKETED", "SOLID HIT FIRST" | behind the head string (-0.45,+0.78) |
+| 7 | opponent | legal, 2 down | "Solid pocketed" | stays |
+| 8 | opponent | foul (hit the 8) | "8-BALL HIT FIRST" (tag with a person icon) | head spot; "MOVE CUE BALL" for you |
+| 9 | you | legal, 3 down | "SOLID POCKETED", "SOLID HIT FIRST" | head spot; plugin put it back |
+| 10 | opponent | foul (hit the 7) | | stays |
+| 11 | you | legal | "SOLID HIT FIRST" | head spot; plugin put it back |
+| 12-14 | opponent | 12 foul, 13 legal, 14 legal | (recording on the desktop) | |
+| 15 | you | legal, 8 down | the game ended its simulation right after | |
+
+- **Turns.** The game passes the turn by its 8-ball rules. Red tags are your fouls, tags with a
+  person icon the opponent's; the bottom-centre line says "Take your shot" or "Wait your turn".
+- **Groups.** You got stripes: every shot of yours on a solid is a game foul, ball in hand to the
+  computer (the cue ball to the head spot or behind the head string).
+- **Balls 10-15** out of play count as "STRIPE OFF TABLE" (a foul) after the break.
+- **Whose shot.** The cue-active byte (`+0xBD0DE`) rose before each of your shots (1, 4, 6, 9, 11,
+  15) and never before the computer's. That is how 1.3.0 tells them apart.
+- **Probe cell `+0x4415F0`** (script region) went 0 to 6: +1 after each of your shots that the game
+  called a foul (1, 4, 6, 9, 11) and +1 at shot 15 (game over). Not after the computer's foul at shot
+  8. `+0x512EA0` stayed 1; `+0x5972C4` and `+0x54415C` were unreadable (region at `0x2836B0000`).
+- **The cue heading** (`+0xBD0A4`, the hit native's heading) is in degrees in table coordinates and
+  points along the cue towards the player: the cue ball travels at `atan2(dy, dx) = heading - 180`.
+  Shots 1, 2, 4 and 6 (first-tick movement against the logged heading) agree within a degree.
+  Power ran 1.65 to 3.65 on normal shots, 5.47 on the break.
+- **The prompt line** (1.2.1 `hud_style = prompt`) was readable when you stood at the table (it is
+  drawn at your character) and shrank to a small red mark while aiming.
+
+## The bottom-centre line (static analysis)
+
+- The game's own line ("Take your shot", "Wait your turn", "Hold L2 to aim...") is drawn by the pool
+  script through the HUD message system. `HUD::_PLAY_HUD_MESSAGE_00..12` (handlers at RVA
+  `0x44C1670` + `0xC0 * n`) take one argument: a pointer to an object in the script heap (the handler
+  checks it against the young region at RVA `0xABCE178` and marks the card table), passed to
+  `0x44F2860`. A plugin cannot make such an object without VISE's script-heap support, which VISE
+  keeps for Luau (`vise.gameui.hud`, message types 0, 1, 3, 4, 6, 7, 8, 11, 12; the core logs
+  `game ui surfaces: hud=ready`). Which type is the bottom line is not known.
+- `HUD::_SET_CUSTOM_UI_MESSAGE_HASH` and `_SET_CUSTOM_MESSAGE_LABEL` call slots `0x68` and `0x70` of a
+  UI object at RVA `0x9E24DA0` (29 code references); not followed further.
+- The label route (lending the label that holds "Take your shot", as the list menu lends
+  `INTERACT_*`) needs that label's hash; the text store (`DOES_TEXT_LABEL_EXIST` -> `0x1CD5270` ->
+  `0x375D280` -> `0x37580D0`, banks at RVA `0xAB44480`, count at `0xAB4449C`) was not decoded far
+  enough to find it.
+- 1.3.0's `hud_style = bottom` therefore uses the interaction prompt at a world point in front of the
+  camera, checked with `HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION` to land near (0.5, 0.84) of
+  the screen. Not seen in the game.
 
 ## Not known
 

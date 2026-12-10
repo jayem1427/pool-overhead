@@ -53,7 +53,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.2.1";
+constexpr char kVersion[] = "1.3.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -85,8 +85,9 @@ float g_tableDist = 4.0f;
 bool g_randomRack = true, g_swap89 = false, g_hud = true;
 int g_restMs = 800;
 bool g_log8 = true, g_logThreads = true, g_verbose = true;
-enum HudStyle { kHudLog, kHudHint, kHudPrompt };
-HudStyle g_hudStyle = kHudPrompt;
+enum HudStyle { kHudLog, kHudHint, kHudPrompt, kHudBottom };
+HudStyle g_hudStyle = kHudHint;
+bool g_aiNine = true;  // aim the computer's shots at the lowest ball (see aiTakeOver)
 float g_hudSeconds = 3.5f;
 bool g_enforce = true;  // put the cue ball back where it stopped after a legal shot (see enforceCue)
 
@@ -151,10 +152,14 @@ void loadSettings() {
     g_randomRack = iniInt(ini, L"nineball", L"random_rack", 1) != 0;
     g_swap89 = iniInt(ini, L"nineball", L"swap_8_and_9", 0) != 0;
     g_hud = iniInt(ini, L"nineball", L"hud", 1) != 0;
-    std::wstring style = iniStr(ini, L"nineball", L"hud_style", L"prompt");
-    g_hudStyle = _wcsicmp(style.c_str(), L"hint") == 0 ? kHudHint : _wcsicmp(style.c_str(), L"log") == 0 ? kHudLog : kHudPrompt;
+    std::wstring style = iniStr(ini, L"nineball", L"hud_style", L"hint");
+    g_hudStyle = _wcsicmp(style.c_str(), L"prompt") == 0   ? kHudPrompt
+                 : _wcsicmp(style.c_str(), L"bottom") == 0 ? kHudBottom
+                 : _wcsicmp(style.c_str(), L"log") == 0    ? kHudLog
+                                                           : kHudHint;
     g_hudSeconds = std::clamp(iniFloat(ini, L"nineball", L"hud_seconds", 3.5f), 1.5f, 8.0f);
     g_enforce = iniInt(ini, L"nineball", L"enforce", 1) != 0;
+    g_aiNine = iniInt(ini, L"nineball", L"ai_nine", 1) != 0;
     g_restMs = std::clamp(iniInt(ini, L"nineball", L"rest_ms", 800), 300, 5000);
     g_log8 = iniInt(ini, L"debug", L"log_8ball_shots", 1) != 0;
     g_logThreads = iniInt(ini, L"debug", L"log_script_threads", 1) != 0;
@@ -527,6 +532,7 @@ struct Snap {
     int frame = 0;         // frames since the last hit (stops at 299)
     bool aiming = false, hit = false, cue = false;
     float power = 0, heading = 0;
+    float spin[2] = {};    // +0xBD090: the strike offset of the last hit, as the game scaled it
     bool table = false;
     int objs = 0, onCount = 0;
 };
@@ -555,6 +561,7 @@ bool readSnap(const SimRef& sim, Snap& s) {
     if (!finite3(s.right) || !finite3(s.fwd) || !finite3(s.up) || !finite3(s.origin)) return false;
     memcpy(&s.power, tail + kTailPower, 4);
     memcpy(&s.heading, tail + kTailHeading, 4);
+    memcpy(s.spin, tail + 0x70, 8);
     memcpy(&s.frame, tail + kTailFrame, 4);
     s.aiming = (tail[kTailAiming] & 1) != 0;
     s.hit = tail[kTailHit] == 1;
@@ -717,9 +724,176 @@ bool promptShow(const char* text, float seconds, ULONGLONG now) {
     return true;
 }
 
+// ---- hud_style = bottom: the line near the bottom centre of the screen ---------------------------------
+// The game's own bottom-centre instruction line ("Take your shot", "Wait your turn") is drawn by the
+// pool script through the game's HUD message system: PLAY_HUD_MESSAGE_nn take a script heap object
+// and VISE builds those messages only for Luau (vise.gameui), so a plugin cannot post one. What a plugin
+// can do: the same interaction prompt as hud_style = prompt, but placed at a world point just in front
+// of the camera that the game's own projection (HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION) puts at
+// the bottom centre of the screen, and moved when the camera moves. Every step is logged ("hud bottom:").
+// Not seen in the game yet; if it does not show, hud_style = hint is the readable fallback.
+constexpr float kBottomX = 0.5f, kBottomY = 0.84f;
+int g_bottomId;
+ULONGLONG g_bottomUntil, g_bottomNextCheck;
+vise::Vec3 g_bottomAt;
+std::string g_bottomText;
+int g_bottomMoves, g_bottomFails, g_bottomLogged;
+bool g_bottomDegrees, g_bottomUnitKnown;
+
+bool project(const vise::Vec3& p, float& sx, float& sy, int& status) {
+    sx = sy = -1.0f;
+    auto st = g_inv.try_call<int32_t>(N::HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION, p, &sx, &sy);
+    if (!st.has_value()) return false;
+    status = *st;
+    return std::isfinite(sx) && std::isfinite(sy);
+}
+
+bool onBottom(float sx, float sy) {
+    return std::fabs(sx - kBottomX) < 0.12f && sy > 0.72f && sy < 0.95f;
+}
+
+// A world point that the game projects near (kBottomX, kBottomY). The camera's rotation is taken as
+// radians (as GET_GAMEPLAY_CAM_ROT gives it) and as degrees; the projection decides which is right.
+bool bottomPoint(vise::Vec3& out, float& sx, float& sy) {
+    auto cam = g_inv.try_call<vise::Vec3>(N::CAMERA::GET_FINAL_RENDERED_CAM_COORD);
+    auto rot = g_inv.try_call<vise::Vec3>(N::CAMERA::GET_FINAL_RENDERED_CAM_ROT, static_cast<int32_t>(2));
+    auto fov = g_inv.try_call<float>(N::CAMERA::GET_FINAL_RENDERED_CAM_FOV);
+    if (!cam.has_value() || !rot.has_value() || !vise::game::is_finite(*cam) || !vise::game::is_finite(*rot)) {
+        if (g_bottomLogged++ < 3) logf("hud bottom: the camera could not be read");
+        return false;
+    }
+    float vfov = fov.has_value() && std::isfinite(*fov) && *fov > 5.0f && *fov < 130.0f ? *fov : 50.0f;
+    float bestScore = 1e9f;
+    vise::Vec3 best{};
+    float bx = -1, by = -1;
+    bool bestDeg = false;
+    for (int unit = 0; unit < 2; unit++) {
+        bool deg = unit == 1;
+        if (g_bottomUnitKnown && deg != g_bottomDegrees) continue;
+        float k = deg ? nb::kPi / 180.0f : 1.0f;
+        float pitch = rot->x * k, yaw = rot->z * k;
+        float fx = -std::sin(yaw) * std::cos(pitch), fy = std::cos(yaw) * std::cos(pitch), fz = std::sin(pitch);
+        // right = forward x world up, up = right x forward
+        float rx = fy, ry = -fx, rl = std::sqrt(rx * rx + ry * ry);
+        if (rl < 1e-4f) continue;
+        rx /= rl;
+        ry /= rl;
+        float ux = -fz * ry, uy = fz * rx, uz = rx * fy - ry * fx;
+        const float dist = 1.2f;
+        float down = dist * std::tan(vfov * 0.5f * nb::kPi / 180.0f) * 0.68f;
+        for (int pass = 0; pass < 3; pass++) {
+            vise::Vec3 p{cam->x + fx * dist - ux * down, cam->y + fy * dist - uy * down, cam->z + fz * dist - uz * down};
+            float px, py;
+            int st = 0;
+            if (!project(p, px, py, st)) break;
+            float score = std::fabs(px - kBottomX) + std::fabs(py - kBottomY);
+            if (g_verbose && g_bottomLogged < 12) {
+                g_bottomLogged++;
+                logf("hud bottom: cam (%.2f,%.2f,%.2f) rot (%.2f,%.2f,%.2f) as %s, fov %.1f: point %d projects to (%.3f,%.3f) status %d",
+                     cam->x, cam->y, cam->z, rot->x, rot->y, rot->z, deg ? "degrees" : "radians", vfov, pass, px, py, st);
+            }
+            if (score < bestScore) {
+                bestScore = score;
+                best = p;
+                bx = px;
+                by = py;
+                bestDeg = deg;
+            }
+            // Move the point by how far its projection is off (the screen's y runs down).
+            if (py > 0.5f && py < 1.5f && std::fabs(py - kBottomY) > 0.02f) down *= (kBottomY - 0.5f) / (py - 0.5f);
+            else break;
+        }
+    }
+    if (bestScore > 0.2f || !onBottom(bx, by)) {
+        if (g_bottomLogged++ < 6) logf("hud bottom: no point found that projects to the bottom centre (best (%.3f,%.3f))", bx, by);
+        return false;
+    }
+    if (!g_bottomUnitKnown) {
+        g_bottomUnitKnown = true;
+        g_bottomDegrees = bestDeg;
+        logf("hud bottom: the camera rotation reads as %s", bestDeg ? "degrees" : "radians");
+    }
+    out = best;
+    sx = bx;
+    sy = by;
+    return true;
+}
+
+void bottomRemove() {
+    if (!g_bottomId) return;
+    (void)g_inv.invoke_void(N::PLAYER::_UNREGISTER_STANDALONE_INTERACTION, g_bottomId);
+    g_bottomId = 0;
+}
+
+// Registers the prompt at a world point (no entity), with the words, and shows it.
+bool bottomPlace(const std::string& text) {
+    if (g_promptState == 0)
+        g_promptState = g_host.resolve_native_name("VISE::_SET_INTERACTION_PROMPT_TEXT", &g_promptSetText) == VISE_OK && g_promptSetText ? 1 : 2;
+    if (g_promptState != 1) {
+        logf("hud bottom: VISE::_SET_INTERACTION_PROMPT_TEXT is not offered by this VISE");
+        return false;
+    }
+    vise::Vec3 at;
+    float sx, sy;
+    if (!bottomPoint(at, sx, sy)) return false;
+    bottomRemove();
+    vise::NativeCall reg;
+    reg.push_i32(kPromptDefinition);
+    reg.push_vec3(at);
+    reg.push_handle(NativeHandle{});
+    reg.push_vec3(vise::Vec3{0.0f, 0.0f, 0.0f});
+    reg.push_bool(false);
+    reg.push_bool(false);
+    reg.push_i32(0);
+    reg.push_bool(false);
+    if (!g_inv.call_raw(N::PLAYER::_REGISTER_STANDALONE_INTERACTION, reg) || reg.return_i32() == 0) {
+        logf("hud bottom: the game made no interaction at (%.2f,%.2f,%.2f)", at.x, at.y, at.z);
+        return false;
+    }
+    int id = reg.return_i32();
+    g_bottomText = text;
+    vise::NativeCall st;
+    st.push_i32(id);
+    st.push_u64(reinterpret_cast<uintptr_t>(g_bottomText.c_str()));
+    bool textOk = g_inv.call_raw(g_promptSetText, st);
+    bool granted = g_inv.invoke_void(N::PLAYER::_GRANT_INTERACTION, id);
+    g_bottomId = id;
+    if (!textOk || !granted) {
+        logf("hud bottom: interaction %d: %s", id, !granted ? "the grant failed" : "the text could not be set");
+        bottomRemove();
+        return false;
+    }
+    g_bottomAt = at;
+    if (g_verbose) logf("hud bottom: interaction %d at (%.2f,%.2f,%.2f), on screen at (%.3f,%.3f)", id, at.x, at.y, at.z, sx, sy);
+    return true;
+}
+
+bool bottomShow(const char* text, float seconds, ULONGLONG now) {
+    if (!bottomPlace(text)) return false;
+    g_bottomUntil = now + static_cast<ULONGLONG>(seconds * 1000.0f);
+    g_bottomNextCheck = now + 250;
+    return true;
+}
+
 // Each script tick: take the note down when its time is up.
 void hudTick(ULONGLONG now) {
     if (g_promptId && now >= g_promptUntil) promptRemove();
+    if (!g_bottomId) return;
+    if (now >= g_bottomUntil) {
+        bottomRemove();
+        if (g_verbose) logf("hud bottom: taken down (moved with the camera %d time(s))", g_bottomMoves);
+        g_bottomMoves = 0;
+        return;
+    }
+    if (now < g_bottomNextCheck) return;
+    g_bottomNextCheck = now + 250;
+    float sx, sy;
+    int st = 0;
+    if (project(g_bottomAt, sx, sy, st) && onBottom(sx, sy)) return;
+    // The camera moved: put the line in front of it again (at most 4 times a second).
+    std::string text = g_bottomText;
+    if (bottomPlace(text)) g_bottomMoves++;
+    else bottomRemove();
 }
 
 void hint(const char* titleIn, const char* bodyIn, float seconds) {
@@ -732,6 +906,27 @@ void hint(const char* titleIn, const char* bodyIn, float seconds) {
         std::string& t = kept[keptAt];
         std::string& b = kept[keptAt + 1];
         keptAt = (keptAt + 2) % 16;
+        t = titleIn;
+        b = bodyIn;
+        hintBox(t.c_str(), b.c_str(), seconds);
+        return;
+    }
+    if (g_hudStyle == kHudBottom) {
+        char line[160];
+        _snprintf_s(line, _TRUNCATE, "%s: %s", titleIn, bodyIn);
+        if (g_bottomFails < 3 && bottomShow(line, std::min(seconds, g_hudSeconds), GetTickCount64())) {
+            g_bottomFails = 0;
+            return;
+        }
+        if (g_bottomFails < 3 && ++g_bottomFails >= 3)
+            logf("hud bottom: failed 3 times in a row: the hint box is used from here (hud_style = hint)");
+        else if (g_bottomFails < 3)
+            logf("hud bottom: not shown (%d); the hint box shows this call", g_bottomFails);
+        static std::string kept[8];
+        static int keptAt;
+        std::string& t = kept[keptAt];
+        std::string& b = kept[keptAt + 1];
+        keptAt = (keptAt + 2) % 8;
         t = titleIn;
         b = bodyIn;
         hintBox(t.c_str(), b.c_str(), seconds);
@@ -956,6 +1151,13 @@ bool g_inShot, g_shotMoved, g_leftRack;
 ULONGLONG g_shotStart, g_lastMove, g_lastCueLog, g_lastDriftLog;
 int g_shots;                        // shots seen in this game
 bool g_sawShot;
+bool g_cueSeen = true;              // the player's cue was active since the last shot (the break is the player's)
+bool g_byPlayer = true;             // the shot in progress (or the last one) is the player's
+int g_youShots, g_oppShots;
+bool g_aiOff;                       // ai_nine stood down for this game
+int g_aiTaken, g_aiLeft, g_aiFails;
+bool g_aiCheck;                     // check on the next tick that our shot is the one being played
+nb::AimPlan g_aiPlan;
 
 // 9-ball
 nb::Roles g_roles;
@@ -1230,6 +1432,7 @@ ShotEvent trackShot(const Snap& s, ULONGLONG now) {
     }
     bool hit = g_prevValid && s.frame >= 0 && s.frame != g_prev.frame && (s.frame < g_prev.frame || g_prev.frame < 0);
     if (g_prevValid && s.hit != g_prev.hit) logf("turn: hit flag %d->%d (frame %d)", g_prev.hit, s.hit, s.frame);
+    if (!g_inShot && s.cue) g_cueSeen = true;
     if (!g_inShot) {
         if (!hit) {
             // Not a shot: note what the game does between shots.
@@ -1261,7 +1464,11 @@ ShotEvent trackShot(const Snap& s, ULONGLONG now) {
         g_before = g_restValid ? g_rest : g_prevValid ? g_prev : s;
         g_shots++;
         g_sawShot = true;
-        logf("shot %d: hit (frame counter %d -> %d): power %.3f, heading %.3f", g_shots, g_prev.frame, s.frame, s.power, s.heading);
+        g_byPlayer = nb::playersShot(g_cueSeen);
+        g_cueSeen = false;
+        (g_byPlayer ? g_youShots : g_oppShots)++;
+        logf("shot %d: hit (frame counter %d -> %d): power %.3f, heading %.3f, strike offset (%.3f,%.3f); by %s", g_shots, g_prev.frame,
+             s.frame, s.power, s.heading, s.spin[0], s.spin[1], g_byPlayer ? "you (your cue was active since the last shot)" : "the opponent (no cue of yours since the last shot)");
         probeAt("shot_start", s);
         return kStarted;
     }
@@ -1341,8 +1548,8 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
     }
     if (r.noRail) n += sprintf_s(why + n, sizeof(why) - n, "no cushion after the hit, ");
     if (n >= 2) why[n - 2] = '\0';
-    logf("ruling %d (shot %d): %s | on: %d | first hit: %d | down: %s | scratch %d, no hit %d, wrong ball %d, no cushion %d | 9 down %d | next on: %d",
-         g_ruled, g_shots, r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL, keeps the table" : "LEGAL, turn passes", r.lowest,
+    logf("ruling %d (shot %d, %s): %s | on: %d | first hit: %d | down: %s | scratch %d, no hit %d, wrong ball %d, no cushion %d | 9 down %d | next on: %d",
+         g_ruled, g_shots, g_byPlayer ? "yours" : "the opponent's", r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL, keeps the table" : "LEGAL, turn passes", r.lowest,
          r.firstRole, r.nPocketed ? down : "none", r.scratch, r.noHit, r.wrongBall, r.noRail, r.nineDown, r.nextLowest);
 
     g_keep = CueKeep{};
@@ -1355,8 +1562,10 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
     char body[300];
     if (r.win) {
         g_phase = kOver9;
-        hint("9-BALL", "The 9 is down on a legal shot: rack won.", 6.0f);
-        logf("game: 9-ball rack won at shot %d; NineBall only watches from here", g_shots);
+        hint("9-BALL", g_byPlayer ? "The 9 is down on a legal shot: you win the rack." : "The 9 is down on a legal shot: the opponent wins the rack.", 6.0f);
+        logf("game: 9-ball rack won by %s at shot %d; the game's own script does not know (it plays on by 8-ball rules); NineBall only "
+             "watches from here and logs what the game does next",
+             g_byPlayer ? "you" : "the opponent", g_shots);
         return;
     }
     if (r.respotNine) {
@@ -1375,9 +1584,12 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
             logf("respot: no free place on the long string for the 9: it stays down");
         }
     }
-    if (r.foul) sprintf_s(body, "Foul: %s. Ball in hand.%s On: %d.", why, r.respotNine ? " 9 re-spotted." : "", r.nextLowest);
-    else if (r.keepsTurn) sprintf_s(body, "Legal, %s down: shoot again. On: %d.", down, r.nextLowest);
-    else sprintf_s(body, "Legal, nothing down: turn passes. On: %d.", r.nextLowest);
+    const char* who = g_byPlayer ? "You" : "Opponent";
+    if (r.foul)
+        sprintf_s(body, "%s: foul, %s. %s has ball in hand.%s On: %d.", who, why, g_byPlayer ? "Opponent" : "You",
+                  r.respotNine ? " 9 re-spotted." : "", r.nextLowest);
+    else if (r.keepsTurn) sprintf_s(body, "%s: legal, %s down, shoots again. On: %d.", who, down, r.nextLowest);
+    else sprintf_s(body, "%s: legal, nothing down, turn passes. On: %d.", who, r.nextLowest);
     hint("9-BALL", body, 4.0f);
 }
 
@@ -1485,6 +1697,12 @@ void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
     g_ruled = 0;
     g_keepFails = 0;
     g_keepOff = false;
+    g_aiOff = false;
+    g_aiTaken = g_aiLeft = g_aiFails = 0;
+    g_aiCheck = false;
+    g_cueSeen = true;
+    g_byPlayer = true;
+    g_youShots = g_oppShots = 0;
     g_reracks = 0;
     g_reparks = 0;
     g_verify = false;
@@ -1524,7 +1742,9 @@ void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
 }
 
 void leave(const char* why, const Snap* last) {
-    logf("game: sim %d left (%s); it was in '%s' with %d shot(s) seen, %d ruled", g_sim.id, why, kPhaseNames[g_phase], g_shots, g_ruled);
+    logf("game: sim %d left (%s); it was in '%s' with %d shot(s) seen (%d yours, %d the opponent's), %d ruled; ai_nine took %d opponent "
+         "shot(s) over and left %d alone",
+         g_sim.id, why, kPhaseNames[g_phase], g_shots, g_youShots, g_oppShots, g_ruled, g_aiTaken, g_aiLeft);
     if (g_restValid) logBalls("at the last reading", g_rest);
     research::gameEnded(last ? facts(*last) : g_restValid ? facts(g_rest) : "no last reading");
     stopChoosing("the game ended");
@@ -1592,8 +1812,101 @@ void enforceCue(const Snap& s, ULONGLONG now) {
     }
 }
 
+// ---- the computer opponent's 9-ball shot (ai_nine = 1) --------------------------------------------------
+// The game's pool script picks the computer's shot by 8-ball rules and plays it with
+// MISC::_HIT_POOL_CUE_BALL(sim, heading, power, strike offset, ped). Its handler only stores the heading
+// (+0xBD0A4) and power (+0xBD0A0), sets the hit pending, clears the shot records and restarts the frame
+// counter; the next simulation step sends the cue ball. The plugin sees the hit one tick later (frame 1 or
+// 2), before the cue ball has reached any ball. If the computer is not aiming at the lowest ball, the
+// plugin puts the cue ball back where it stood (MISC::_SET_POOL_BALL_POSITION, which also stops it) and
+// plays its own shot at the lowest ball through the same MISC::_HIT_POOL_CUE_BALL: a ghost-ball aim at the
+// best open pocket, else a full hit on the ball. No memory is written. The next reading must show the
+// game's heading and power at ours; twice not, and it stops for the game.
+
+bool nativeHit(int sim, float heading, float power) {
+    vise::NativeCall nc;  // MISC::_HIT_POOL_CUE_BALL(sim, heading, power, strike offset x/y in one cell, ped)
+    nc.push_i32(sim);
+    nc.push_f32(heading);
+    nc.push_f32(power);
+    nc.push_u64(vise::game::detail::pack_f32_pair(0.0f, 0.0f));
+    nc.push_handle(NativeHandle{});  // no ped: the handler then passes 0 for its ped flag
+    return g_inv.call_raw(N::MISC::_HIT_POOL_CUE_BALL, nc);
+}
+
+void aiTakeOver(const Snap& s) {
+    if (!g_aiNine || g_aiOff || g_byPlayer || g_phase != kPlay9) return;
+    const Snap& b = g_before;
+    char why[160] = "";
+    float cx = s.b[0].x - b.b[0].x, cy = s.b[0].y - b.b[0].y;
+    if (s.frame < 0 || s.frame > 3) sprintf_s(why, "the hit was seen late (frame %d)", s.frame);
+    else if (!b.b[0].on || !s.b[0].on) sprintf_s(why, "the cue ball is not on the table");
+    else if (!sameObjectBalls(b, s)) sprintf_s(why, "an object ball has already moved");
+    else if (cx * cx + cy * cy > 0.30f * 0.30f) sprintf_s(why, "the cue ball has already gone %.2f m", std::sqrt(cx * cx + cy * cy));
+    if (why[0]) {
+        logf("ai: shot %d is the opponent's: left alone (%s)", g_shots, why);
+        return;
+    }
+    nb::XY balls[nb::kBalls];
+    bool on[nb::kBalls];
+    for (int i = 0; i < nb::kBalls; i++) {
+        balls[i] = nb::XY{b.b[i].x, b.b[i].y};
+        on[i] = b.b[i].on;
+    }
+    int lowest = nb::lowestOn(g_roles, tableState(b));
+    if (lowest == 0) return;
+    int target = g_roles.slotOf(lowest);
+    int theirs = nb::firstContact(balls, on, s.heading);
+    if (theirs == target) {
+        g_aiLeft++;
+        logf("ai: shot %d: the opponent aims at the %d already (heading %.2f, power %.2f): left alone", g_shots, lowest, s.heading, s.power);
+        return;
+    }
+    nb::AimPlan plan = nb::planShot(balls, on, target);
+    int ours = plan.ok ? nb::firstContact(balls, on, plan.heading) : -1;
+    if (!plan.ok || ours != target) {
+        logf("ai: shot %d: no clear line to the %d (first ball on our line: slot %d): the opponent's shot stands", g_shots, lowest, ours);
+        return;
+    }
+    float wx, wy;
+    toWorld(b, b.b[0].x, b.b[0].y, wx, wy);
+    logf("ai: shot %d: the opponent aimed at slot %d (heading %.2f, power %.2f, offset (%.3f,%.3f)); the %d is on: our shot heading %.2f, "
+         "power %.2f, %s%d, cut %.1f, ghost ball (%+.3f,%+.3f), from (%+.3f,%+.3f)",
+         g_shots, theirs, s.heading, s.power, s.spin[0], s.spin[1], lowest, plan.heading, plan.power,
+         plan.pocket >= 0 ? "pocket " : "full hit, no open pocket ", plan.pocket, plan.cut, plan.aim.x, plan.aim.y, b.b[0].x, b.b[0].y);
+    if (!nativeSetBall(g_sim.id, 0, wx, wy) || !nativeHit(g_sim.id, plan.heading, plan.power)) {
+        logf("ai: a call failed: off for the rest of this game");
+        g_aiOff = true;
+        return;
+    }
+    g_aiPlan = plan;
+    g_aiCheck = true;
+    g_aiTaken++;
+}
+
+// The tick after aiTakeOver: the game must show our heading and power.
+void aiVerify(const Snap& s) {
+    if (!g_aiCheck) return;
+    g_aiCheck = false;
+    bool ok = nb::headingGap(s.heading, g_aiPlan.heading) < 0.05f && std::fabs(s.power - g_aiPlan.power) < 0.01f;
+    logf("ai: next reading: heading %.2f, power %.2f, frame %d, cue ball (%+.3f,%+.3f): %s", s.heading, s.power, s.frame, s.b[0].x, s.b[0].y,
+         ok ? "our shot is being played" : "NOT our shot");
+    if (ok) {
+        g_aiFails = 0;
+        return;
+    }
+    if (++g_aiFails >= 2) {
+        g_aiOff = true;
+        logf("ai: the game did not take our shot twice: off for the rest of this game");
+    }
+}
+
 void play9Tick(const Snap& s, ShotEvent ev, ULONGLONG now) {
-    if (ev == kStarted) g_keep = CueKeep{};
+    if (ev == kStarted) {
+        g_keep = CueKeep{};
+        aiTakeOver(s);
+        return;
+    }
+    if (g_aiCheck && ev == kNone) aiVerify(s);
     if (ev == kEnded) {
         shotEnded(s, now);
         return;
@@ -1777,9 +2090,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s, %.1f s), enforce %d, research %d%s",
+    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s, %.1f s), enforce %d, ai_nine %d, research %d%s",
          kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
-         g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud, g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : "log", g_hudSeconds, g_enforce, g_researchWanted,
+         g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud,
+         g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : g_hudStyle == kHudBottom ? "bottom" : "log", g_hudSeconds, g_enforce,
+         g_aiNine, g_researchWanted,
          g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "");
     return VISE_OK;
 }

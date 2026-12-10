@@ -280,4 +280,139 @@ inline bool cueSpotFree(const XY* others, int n, const XY& spot) {
     return true;
 }
 
+// ---- the opponent's shot (ai_nine) -------------------------------------------------------------------
+// The game's cue heading, as MISC::_HIT_POOL_CUE_BALL takes it and the simulation keeps it at +0xBD0A4,
+// is in degrees in table coordinates and points from the cue ball back along the cue: the cue ball
+// travels at atan2(dy, dx) = heading - 180. Read from the 1.2.1 session: four shots whose first tick
+// moved the cue ball by (+0.002,-0.235) at 90.437, (-0.050,-0.083) at 58.918, (-0.090,+0.219) at
+// -67.669 and (+0.092,-0.127) at -233.929 all agree within a degree.
+inline constexpr float kPi = 3.14159265358979f;
+
+inline float normDeg(float d) {
+    d = std::fmod(d, 360.0f);
+    if (d <= -180.0f) d += 360.0f;
+    if (d > 180.0f) d -= 360.0f;
+    return d;
+}
+
+// The heading that sends the cue ball along (dx, dy).
+inline float headingFor(float dx, float dy) {
+    return normDeg(std::atan2(dy, dx) * 180.0f / kPi + 180.0f);
+}
+
+// The direction (unit) the cue ball travels for a heading.
+inline XY travelOf(float heading) {
+    float a = (heading - 180.0f) * kPi / 180.0f;
+    return XY{std::cos(a), std::sin(a)};
+}
+
+// The smallest angle between two headings, degrees.
+inline float headingGap(float a, float b) {
+    return std::fabs(normDeg(a - b));
+}
+
+// Distance from point p to the segment a-b.
+inline float segDist(XY a, XY b, XY p) {
+    float vx = b.x - a.x, vy = b.y - a.y, wx = p.x - a.x, wy = p.y - a.y;
+    float l2 = vx * vx + vy * vy;
+    float t = l2 > 0 ? (wx * vx + wy * vy) / l2 : 0.0f;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    float dx = a.x + t * vx - p.x, dy = a.y + t * vy - p.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+struct AimPlan {
+    bool ok = false;
+    int target = -1;      // slot aimed at
+    int pocket = -1;      // pocket index, -1 = a plain hit on the target's centre
+    XY aim;               // where the cue ball's centre is sent (the ghost ball)
+    float cut = 0;        // cut angle, degrees
+    float heading = 0, power = 0;
+};
+
+// A shot at slot `target` for a cue ball at balls[0]; on[i] says which slots are on the bed.
+// Tries every pocket with a ghost-ball aim whose two paths are clear of the other balls and whose
+// cut is under 70 degrees, scoring shorter and straighter shots higher. With no such pocket it
+// hits the target full in the face (direction cue -> target). Power grows with the distances,
+// between 1.7 and 4.2 (the game's own shots in 1.2.1 used 1.65 to 3.65, 5.5 on the break).
+inline AimPlan planShot(const XY* balls, const bool* on, int target) {
+    AimPlan p;
+    if (target <= 0 || target >= kBalls || !on[0] || !on[target]) return p;
+    const XY c = balls[0], t = balls[target];
+    float best = 1e9f;
+    for (int k = 0; k < 6; k++) {
+        XY pk = kPocket[k];
+        float ux = pk.x - t.x, uy = pk.y - t.y, ul = std::sqrt(ux * ux + uy * uy);
+        if (ul < 1e-4f) continue;
+        ux /= ul;
+        uy /= ul;
+        XY g{t.x - kBallD * ux, t.y - kBallD * uy};
+        float gx = g.x - c.x, gy = g.y - c.y, gl = std::sqrt(gx * gx + gy * gy);
+        if (gl < 1e-4f) continue;
+        float cosCut = (gx * ux + gy * uy) / gl;
+        float cut = std::acos(cosCut < -1 ? -1 : cosCut > 1 ? 1 : cosCut) * 180.0f / kPi;
+        if (cut > 70.0f) continue;
+        bool clear = true;
+        for (int i = 1; i < kBalls && clear; i++) {
+            if (i == target || !on[i]) continue;
+            if (segDist(c, g, balls[i]) < kBallD * 0.98f) clear = false;
+            if (segDist(t, pk, balls[i]) < kBallD * 0.98f) clear = false;
+        }
+        if (!clear) continue;
+        float score = gl + 1.5f * ul + cut / 25.0f;
+        if (score < best) {
+            best = score;
+            p.ok = true;
+            p.pocket = k;
+            p.aim = g;
+            p.cut = cut;
+            float pw = 1.7f + 0.9f * gl + 1.2f * ul / (cosCut > 0.3f ? cosCut : 0.3f);
+            p.power = pw < 1.7f ? 1.7f : pw > 4.2f ? 4.2f : pw;
+        }
+    }
+    if (!p.ok) {
+        float dx = t.x - c.x, dy = t.y - c.y, d = std::sqrt(dx * dx + dy * dy);
+        if (d < 1e-4f) return p;
+        p.ok = true;
+        p.pocket = -1;
+        p.aim = t;
+        p.cut = 0;
+        float pw = 2.0f + 1.0f * d;
+        p.power = pw > 3.5f ? 3.5f : pw;
+    }
+    p.target = target;
+    p.heading = headingFor(p.aim.x - c.x, p.aim.y - c.y);
+    return p;
+}
+
+// Which ball a cue ball sent along `heading` touches first (a swept circle against the others), or -1.
+inline int firstContact(const XY* balls, const bool* on, float heading) {
+    XY d = travelOf(heading);
+    const XY c = balls[0];
+    int bestI = -1;
+    float bestT = 1e9f;
+    for (int i = 1; i < kBalls; i++) {
+        if (!on[i]) continue;
+        float wx = balls[i].x - c.x, wy = balls[i].y - c.y;
+        float along = wx * d.x + wy * d.y;
+        if (along <= 0) continue;
+        float perp2 = wx * wx + wy * wy - along * along;
+        float r2 = kBallD * kBallD;
+        if (perp2 > r2) continue;
+        float tHit = along - std::sqrt(r2 - perp2);
+        if (tHit < bestT) {
+            bestT = tHit;
+            bestI = i;
+        }
+    }
+    return bestI;
+}
+
+// Whose shot it is: the game makes the player's cue active (+0xBD0DE) when the player's turn
+// begins. In 1.2.1 the computer's shots (2, 3, 5, 7, 8, 10, 12, 13, 14) came with no rise of that
+// byte since the shot before, the player's (1, 4, 6, 9, 11, 15) each after one.
+inline bool playersShot(bool cueSeenSinceLastShot) {
+    return cueSeenSinceLastShot;
+}
+
 }  // namespace nb

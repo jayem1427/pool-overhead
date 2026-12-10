@@ -5,12 +5,17 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.2.0).** 1.1.0 was played once: the picker, the 9-ball rack and the referee worked, but
-the game's own 8-ball script kept running underneath (it moved the cue ball to the head spot between
-shots, after shots the referee called legal). 1.2.0 puts the cue ball back where it stopped after a
-legal shot (`enforce = 1`), shows the calls as one small line instead of the hint box, and replaces
-the big research dumps with a few log lines per shot. None of the 1.2.0 changes has been played yet.
-The game's turns and win condition are still its 8-ball ones, see [Known limits](#known-limits).
+**Status (1.3.0).** 1.2.1 was played once (log and screen recording): the list menu, the 9-ball rack
+and the referee worked, and twice the plugin put the cue ball back after the game had moved it. The
+small prompt line of 1.2 was not readable (a small mark near the bottom of the screen). 1.3.0:
+
+- the calls go back to the hint box by default; `hud_style = bottom` tries a line near the bottom
+  centre (see [Known limits](#known-limits): not seen in the game yet);
+- every shot is put down to you or the opponent, and the calls say whose it was;
+- `ai_nine = 1`: when the computer's shot would not hit the lowest ball first, the plugin plays its own
+  shot at the lowest ball instead (not seen in the game yet).
+
+Turns, groups and the end of the game are still the game's 8-ball ones, see [Known limits](#known-limits).
 
 ## What it does
 
@@ -22,8 +27,9 @@ The game's turns and win condition are still its 8-ball ones, see [Known limits]
   the 9 in the middle, the others in a random order. The balls 10 to 15 are taken off the table.
   Picking 8-ball again before the break puts the game's own rack back.
 - **The referee.** After every shot the plugin reads the game's own record of it and calls it by
-  the WPA 9-ball rules, in one short line on screen (a small prompt line for a few seconds) and in
-  full in `vise.log`:
+  the WPA 9-ball rules, on screen (the hint box, or with `hud_style = bottom` one line near the bottom)
+  and in full in `vise.log`. It says whose shot it was (yours or the opponent's: the game makes your
+  cue active when your turn begins):
   - the lowest ball on the table must be the first ball the cue ball hits;
   - after that hit, a ball must go down or some ball must touch a cushion;
   - the cue ball must not go down;
@@ -31,6 +37,13 @@ The game's turns and win condition are still its 8-ball ones, see [Known limits]
   - a ball down on a legal shot keeps the table;
   - the 9 down on a legal shot (on the break or by a combination too) wins the rack;
   - the 9 down on a foul goes back on the foot spot (or the nearest free place behind it).
+
+- **The opponent.** With `ai_nine = 1`, at the first moment of each of the computer's shots the plugin
+  checks whether its line hits the lowest ball first. If not, it puts the cue ball back where it
+  stood and plays its own shot at the lowest ball with the game's `MISC::_HIT_POOL_CUE_BALL`: a
+  ghost-ball shot at the best pocket with a clear path, else a full hit on the ball. You may see the
+  cue ball jump back a few centimetres as it starts. If no ball is in the way of its line, the
+  computer's own shot stands.
 
 ## Controls
 
@@ -47,7 +60,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 
 1. Install [VISE](https://github.com/letilav0/VISE/releases) beside your runner's exe (for larp, `bin\`).
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
-3. Start the game. `vise.log` shows `NineBall: 1.2.0 loaded: ...` once it's in.
+3. Start the game. `vise.log` shows `NineBall: 1.3.0 loaded: ...` once it's in.
 
 ## Settings (`NineBall.ini`)
 
@@ -61,9 +74,10 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `random_rack` | `1` | `0` = the balls 2 to 8 always in the same places |
 | `nineball` | `swap_8_and_9` | `0` | Workaround: the black 8-ball plays the 9, the striped 9 plays the 8 (see below) |
 | `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only |
-| `nineball` | `hud_style` | `prompt` | `prompt` = the game's small prompt line (no picture), `hint` = the old hint box, `log` = `vise.log` only |
+| `nineball` | `hud_style` | `hint` | `hint` = the game's hint box, `bottom` = one line near the bottom centre (try-out, falls back to the hint box), `prompt` = the 1.2 prompt line on your character, `log` = `vise.log` only |
 | `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
 | `nineball` | `enforce` | `1` | After a legal 9-ball shot, put the cue ball back where it stopped if the game moved it (below) |
+| `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball (above) |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
 | `research` | `research` | `0` | `1` = research mode (below): a few `probe` lines per shot |
 | `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
@@ -83,40 +97,43 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 
 ## Known limits
 
-The plugin controls where the balls stand and reads what happened. It does not yet control the
-game's pool script, which still plays 8-ball underneath. So:
+The plugin controls where the balls stand, reads what happened, and (with `ai_nine`) replays the
+computer's shot. It does not control the game's pool script, which still plays 8-ball underneath.
+What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`):
 
-- **The game's script was not found in 1.1.0's dumps.** Turns, fouls and ball in hand are still
-  the game's; only the cue ball position is corrected (above). No game memory is written.
-- **The small line is a prompt.** It uses the game's interaction prompt (the recipe of VISE's own
-  `prompt_helpers.luau`), which this build can show without a picture; it carries the button glyph
-  of a press prompt that does nothing. Not yet seen in the game; if it does not show, `hud_style = hint`
-  brings the old box back. This build has no per-frame text drawing or subtitle natives.
-- **Turns, fouls and ball in hand are the game's, not 9-ball's.** The game decides who shoots next
-  and when the cue ball may be placed, by its 8-ball rules. The plugin announces the 9-ball call.
-  In the first test the game put the cue ball back on the head spot after a break that pocketed
-  two balls: that is the game's script, not the plugin.
-- **The plugin does not know whose shot it is**, so it says "shoot again" or "turn passes" and
-  keeps no score.
-- **The AI opponent plays 8-ball.** It aims at its group, not at the lowest ball.
-- **The win.** The plugin announces the rack won; the game ends the match by its own rules. If it
-  ends when the black 8-ball goes down in mid-rack, `swap_8_and_9 = 1` makes the black ball the
-  money ball (in the middle of the rack) and the striped 9 the 8.
-- **The balls 10 to 15** are off the table for the physics, but the game's script was not told
-  they were pocketed.
+- **Turns are the game's.** It passes the turn by its 8-ball rules, whatever the 9-ball call says.
+- **Groups.** After the first ball down the game gives out solids and stripes. In a 9-ball rack the
+  only stripe is the 9, so if you get stripes, almost every shot of yours is an 8-ball foul to the game
+  ("SOLID HIT FIRST", "SOLID POCKETED"): it hands the computer the turn with ball in hand. After a shot
+  that 9-ball calls legal, `enforce` puts the cue ball back where it stopped, so the computer plays it
+  from there; the turn still goes to the computer.
+- **"STRIPE OFF TABLE"** after the break: the game counts the balls 10 to 15 (taken out of play) as
+  knocked off the table: a foul by its rules.
+- **The end.** The game ends the match by 8-ball rules (in 1.2.1 when the 8 went down). The 9 down on
+  a legal shot is announced as the rack won, but the game plays on.
+- **Ball in hand after a 9-ball foul** is only there when the game also calls a foul; the plugin cannot
+  start the game's "move cue ball" mode.
+- **`hud_style = bottom`** is a try-out. The game's own bottom line ("Take your shot", "Wait your
+  turn") is a HUD message posted by the pool script; the game's functions for it take an object of the
+  script heap, and VISE builds such messages only for Luau scripts, so a plugin cannot post one.
+  `bottom` uses the interaction prompt of 1.2 placed at a point in front of the camera that the game's
+  own projection puts at the bottom centre, moved with the camera. It carries the prompt's button glyph.
+  Whether the game draws it in full there or only as a mark is not known; `hint` is the default.
+- **`ai_nine`** acts one tick after the computer's hit (the game's script hits, the simulation moves the
+  ball, then the plugin sees it). Its aim does not use spin or position play, and its power is a guess
+  from the distances. Not seen in the game yet.
+- **Whose shot** is read from the game's "cue active" byte; if a turn of yours ever passes without it,
+  that shot would be taken for the computer's (the log says which it took each shot to be).
 - **Not implemented:** the push-out, three consecutive fouls, the break's four-balls-to-a-cushion
   rule, balls jumped off the table (counted as down).
-- **Not yet seen in the game (1.1.0):** the list menu during the pool minigame (it is the recipe of
-  VISE's own `list_menu_helpers.luau`; whether the pool game minds its input being off for those
-  seconds is not known), going back from the 9-ball rack to the 8-ball rack, and research mode.
 - **The list borrows two text labels** (`INTERACT_DEFUSE`, `INTERACT_THREATEN`) while it is open;
   anything else that shows those labels in those seconds shows "8-Ball" / "9-Ball".
 - **Game build 1.0.2.1 only.** On any other build the plugin says so in `vise.log`, leaves the game
   alone and plays 8-ball.
 
-It never writes to the game's memory. It reads it (after checking the build), and changes ball
-positions only through the game's own `MISC::_SET_POOL_BALL_POSITION` (the cue ball only to put it
-back after a legal shot).
+It never writes to the game's memory. It reads it (after checking the build), changes ball positions
+only through the game's own `MISC::_SET_POOL_BALL_POSITION`, and plays the computer's replaced shots
+through the game's own `MISC::_HIT_POOL_CUE_BALL`.
 [docs/game-notes.md](docs/game-notes.md) has the details.
 
 ## Research mode

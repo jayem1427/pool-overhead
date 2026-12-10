@@ -275,6 +275,63 @@ int main() {
         CHECK(cueSpotFree(nullptr, 0, rest));
     }
 
+    // The cue heading convention, against four shots of the 1.2.1 session (first-tick movement).
+    {
+        auto near = [](float a, float b, float tol) { return headingGap(a, b) <= tol; };
+        CHECK(near(headingFor(0.002f, -0.235f), 90.437f, 1.0f));
+        CHECK(near(headingFor(-0.050f, -0.083f), 58.918f, 1.0f));
+        CHECK(near(headingFor(-0.090f, 0.219f), -67.669f, 1.0f));
+        CHECK(near(headingFor(0.092f, -0.127f), -233.929f, 1.0f));
+        XY d = travelOf(90.437f);
+        CHECK(std::fabs(d.x) < 0.02f && d.y < -0.99f);
+        CHECK(normDeg(540.0f) == 180.0f);
+        CHECK(normDeg(-180.0f) == 180.0f);
+        CHECK(std::fabs(normDeg(-233.929f) - 126.071f) < 0.001f);
+        CHECK(headingGap(179.0f, -179.0f) < 2.01f);
+        CHECK(segDist(XY{0, 0}, XY{1, 0}, XY{0.5f, 0.2f}) > 0.199f && segDist(XY{0, 0}, XY{1, 0}, XY{0.5f, 0.2f}) < 0.201f);
+        CHECK(segDist(XY{0, 0}, XY{1, 0}, XY{2, 0}) > 0.999f);
+    }
+
+    // The opponent's 9-ball shot: aimed at the lowest ball.
+    {
+        XY balls[kBalls] = {};
+        bool on[kBalls] = {};
+        // Cue ball on the head spot, the 1 straight down the table on the foot spot: a straight hit.
+        balls[0] = {0.0f, 0.6465f};
+        balls[1] = {0.0f, -0.6465f};
+        on[0] = on[1] = true;
+        AimPlan p = planShot(balls, on, 1);
+        CHECK(p.ok && p.target == 1);
+        CHECK(firstContact(balls, on, p.heading) == 1);
+        CHECK(p.power >= 1.7f && p.power <= 4.2f);
+        // A ball near the corner pocket 2 (+0.645,-1.261), the cue ball straight behind it: that pocket, no cut.
+        balls[1] = {0.5f, -1.0f};
+        balls[0] = {0.2f, -0.46f};
+        p = planShot(balls, on, 1);
+        CHECK(p.ok && p.pocket == 2);
+        CHECK(p.cut < 5.0f);
+        CHECK(firstContact(balls, on, p.heading) == 1);
+        // The 8 in front of the 1: the ghost-ball paths are blocked, the plan still hits the 1 first if it can.
+        balls[0] = {0.0f, 0.6f};
+        balls[1] = {0.0f, -0.6f};
+        balls[8] = {0.0f, 0.0f};
+        on[8] = true;
+        p = planShot(balls, on, 1);
+        CHECK(p.ok);
+        CHECK(p.pocket == -1);  // every pocket path from here crosses the 8
+        // The 8 a little to one side: a ghost-ball shot that reaches the 1 first.
+        balls[8] = {0.3f, 0.0f};
+        p = planShot(balls, on, 1);
+        CHECK(p.ok && p.pocket >= 0);
+        CHECK(firstContact(balls, on, p.heading) == 1);
+        // Nothing to plan for: a target not on the table, the cue ball off.
+        CHECK(!planShot(balls, on, 2).ok);
+        on[0] = false;
+        CHECK(!planShot(balls, on, 1).ok);
+        // Whose shot: the cue-active rise.
+        CHECK(playersShot(true) && !playersShot(false));
+    }
+
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
