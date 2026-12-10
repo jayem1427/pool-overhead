@@ -64,7 +64,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.5.0";
+constexpr char kVersion[] = "1.5.1";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -1195,8 +1195,10 @@ bool menuOpen(ULONGLONG now) {
 // A press, seen either as "just pressed" or as the button going down between two ticks: a "just
 // pressed" lasts one game frame and a quick tap can fall between two plugin ticks, while the held
 // state lasts as long as the finger is on the button. One press counts once.
-bool menuPressed(int which, uint32_t control) {
-    bool held = padState(N::PAD::IS_CONTROL_PRESSED, control);
+// pad: the same button read straight from the controller (DualSense HID or XInput), so a press the
+// game's control system misses still counts. Both sources feed one held state, so one press counts once.
+bool menuPressed(int which, uint32_t control, bool pad = false) {
+    bool held = padState(N::PAD::IS_CONTROL_PRESSED, control) || pad;
     bool just = padState(N::PAD::IS_CONTROL_JUST_PRESSED, control);
     bool edge = (held || just) && !g_menuHeld[which];
     g_menuHeld[which] = held;
@@ -1206,7 +1208,8 @@ bool menuPressed(int which, uint32_t control) {
 // 0 nothing yet; 8 or 9 picked. Back and the time-out are 8.
 int menuTick(ULONGLONG now) {
     if (!g_menuOpen) return 0;
-    bool up = menuPressed(0, kMenuUp), down = menuPressed(1, kMenuDown);
+    Pad pad = readPad();
+    bool up = menuPressed(0, kMenuUp, pad.up), down = menuPressed(1, kMenuDown, pad.down);
     if (up != down) {
         g_menuRow ^= 1;  // two rows, and the game wraps at both ends
         g_menuSync = 15;
