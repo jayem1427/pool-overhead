@@ -385,6 +385,8 @@ void stopOverhead() {
 
 // ---- each script tick ------------------------------------------------------
 bool g_was;
+// The pool game also changes its camera on R3: for a moment after our press, keep ours in front.
+ULONGLONG g_holdUntil = 0;
 
 void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
@@ -404,6 +406,7 @@ void VISE_CALL onTick(void*, double) {
                 g_poseYaw = yaw;
                 g_poseFov = g_useFov;
                 startOverhead(pos, yaw);
+                g_holdUntil = GetTickCount64() + 1500;
             }
         }
     } else if (g_on) {
@@ -414,6 +417,12 @@ void VISE_CALL onTick(void*, double) {
             // Walked away from the table: off.
             g_on = false;
             stopOverhead();
+        } else if (g_cam != 0 && camExists(g_cam) && GetTickCount64() < g_holdUntil &&
+                   !call<bool>(N::CAMERA::IS_CAM_RENDERING, g_cam)) {
+            // The same R3 press switched the pool game to its own camera: put ours back in front.
+            vise::game::Camera cams(g_inv);
+            cams.set_active(g_cam, true);
+            cams.render_script_cams(true, false, 0, true, false, 0);
         } else if (g_cam != 0 && (!camExists(g_cam) || !call<bool>(N::CAMERA::IS_CAM_RENDERING, g_cam))) {
             // The pool game's shot camera (or a cutscene) took over: drop ours without touching
             // what is shown, and come back once the game's own camera is back.
