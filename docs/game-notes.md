@@ -352,11 +352,97 @@ made and no ball came or went; and the call's own heading does not reach the low
 writes heading and power into argument cells 1 and 2 and zeroes cell 3 (strike offset). Its code checks
 (five, `trap.hpp kIcSigs`) are made before arming; any mismatch and the 1.4 replay alone is used.
 
+## The pool script's rule variables (1.6.0; mapped offline from the 1.5.1 trap)
+
+Material: the 1.5.1 trap of an 8-ball game (`trap-20261210-001500`: `watch.txt` with 3 games, block
+files) and of a 9-ball game (`trap-20261210-002528`: the program dump `prog_9EDAAB12_code.bin`,
+2641328 bytes, and block files; its `watch.txt` was still held open by the game), read against the whole
+program, decoded with `tools\opcodes.json` (the scratch decompiler printed every function involved).
+Offsets are raw, from the object's start; the script's field operand is the offset minus 8 (an object's
+first 8 bytes are its type).
+
+### The objects
+
+- **Player** (one per side, 0x2D8 bytes): the self of the script's `MISC::_HIT_POOL_CUE_BALL` call
+  (code+0x17AF69). In the 8-ball session `0x283AF14B8` (you) and `0x283AF1178` (the opponent).
+- **Game** (0x268 bytes): player `+0x278`. `0x283C14B78` in the 8-ball session; the self of
+  `STAT_POOL_GAME_ENDED` (code+0x19AC5F) and of the first-contact check (code+0x150E45).
+- **Table settings** (0x1A8 bytes): game `+0x220`; the same object as player `+0x270`.
+- **Ball table**: settings `+0x38`, a script array: `+0x08` count (16), `+0x10` entry size, entries from
+  `+0x28` (handler 155 indexes it with a bounds check). Entry `+0x10` group, `+0x14` state.
+
+### The cells
+
+| Object | Offset | Type | Meaning | How it is known |
+|---|---|---|---|---|
+| game | `+0x160` | ptr | the opponent (computer) | watch: constant; = the second player |
+| game | `+0x168` | ptr | the shooter | watch: flips between the two players at every turn change of the 8-ball game (events 2, 5, 19, 25, 29, 33, 37, 42); written only at 0x177C01 / 0x1785C8 (1775F9) with the other player (02B494) |
+| game | `+0x170` | ptr | you | constant; compared with the shooter before GET_PLAYER_INDEX |
+| game | `+0x0DC` | u32 | flags: bit 5 foul, bit 6 legal pot, bit 7/8 a solid/stripe went in on the open table, bit 9 legal break done, bit 14 trick-shot bonus, bit 18 groups given out, bit 27 shot in motion | set/clear sites decoded (below); watch: 0x28828800 before the break (no bit 9, no bit 18) |
+| game | `+0x0A4` | u8 | game over | watch: 0 -> 1 at the end of both games; read at code+0x193BF1 before the end-of-shot ruling |
+| game | `+0x0EC` | i32 | the winner's player index | -1 at the start; written by 19A8D5 (the 8 down) and 19AB16 (the end) |
+| game | `+0x0D4` | i32 | balls down in this visit | reset to 0 at each turn change |
+| player | `+0x168` | i32 | group: `0x69744F73` open, `0x9EF7DC81` solids, `0x72E737B3` stripes, `0x2A13D29A` on the 8 | watch: you open -> stripes and the opponent open -> solids at event 7 of the 8-ball game; the opponent -> on the 8 at event 64; both on the 8 at the end of the 9-ball game; written at 0x15086E/0x15088E/0x1508D7/0x1508F7 (15078B) |
+| player | `+0x138` | i32 | fouls | the 9-ball game ended 8 (you) / 1; +1 on the script's foul path |
+| player | `+0x140` | i32 | shots | +1 in the hit function (code+0x17AFFD) |
+| player | `+0x260` | u8 | player index | compared with PLAYER::GET_PLAYER_INDEX; copied to the winner cell |
+| settings | `+0x7C` | i32 | the game kind: `0x931B0408` 8-ball (also `0x5C3F6CAF`, `0x90AE36D7`: other modes) | 1.5.1 settings block: `0x931B0408`; 69 comparisons in the program |
+| ball entry | `+0x10` | i32 | the ball's group (as the player's, cue `0x5D613117`) | 14FE71 compares it with the shooter's group; 19A689 picks "CUE/SOLID/STRIPE OFF TABLE" by it |
+| ball entry | `+0x14` | i32 | `0xF1434A31` on the table, `0x31474B47` down, `0xC12C2C84` the 8 settled | 19C9D8 writes "down" when a ball drops and ignores balls not "on the table" |
+
+### What the script does with them (decoded)
+
+- **A ball drops**: callback 19C9D8(game, ball) (registered by 19382B with the settings object). Ball
+  not "on the table": return. Ball 0: a "scratch" message. **Ball 8: 19A8D5** (below). Any other:
+  102CC5 (only without bit 18: sets bit 6, and bit 7 for a solid / bit 8 for a stripe) then 14FE71
+  (only with bit 18: bit 6 if the ball's group is the shooter's or the shooter is open, else bit 5
+  "wrong group" with its message).
+- **A ball leaves the table**: callback 19A689(game, ball): bit 5 and "CUE/SOLID/STRIPE OFF TABLE" by
+  the ball's group; ball 8: the shooter loses (foul count +1, winner = the other, game over).
+- **Wrong first contact**: callback 150CF1: bit 5 and its message.
+- **The break**: 16C087(game, legal): legal sets bit 9; illegal sets bit 5 and clears bits 9, 18, 29.
+- **The 8 drops** (19A8D5): before a legal break (no bit 9): the shooter wins. Else the shooter wins if
+  his group is not open and none of his group's balls is still "on the table", else he loses (foul
+  count +1, bit 5, 19AB16 at once). The win path writes winner = shooter's index, then game over = 1,
+  nothing else.
+- **The balls stop** (19382B, every frame while bit 27): max speed (+0xC0) <= 0.005 and game over 0:
+  clear bit 27, call 19C518, which waits for the script's messages and the AI (a 1 s timer) and then
+  calls **1787F5**: 1500A8 (commentary), **15078B** (bit 18 set: nothing; else bit 7 -> the shooter
+  solids, the other stripes, bit 18; bit 8 the reverse; both: neither), then **1775F9**: bit 5 -> the
+  foul path (foul count +1, ball in hand, the shooter = the other player); else bit 6 -> the same player
+  again; else the shooter = the other player. Then bits 5 and 6 are cleared.
+- **Game over set when the balls stop**: no ruling; the end runs (19B8E9 -> 19AB16): with bit 5 (and
+  the 8 not "settled") the win goes to the other player; `STAT_POOL_GAME_ENDED(hash, won, ?, quit)` with
+  won = winner is you.
+
+### The takeover (1.6.0, `src\takeover.hpp`)
+
+| When | Cell | Written | Why |
+|---|---|---|---|
+| each hit (breakpoint on `HIT_POOL_CUE_BALL`, before the ball moves) and each tick | both players `+0x168` | open | no group, no wrong-group foul (14FE71 legal for every ball) |
+| same | game `+0xDC` | bit 18 set | 15078B and 102CC5 never give out groups |
+| same | ball 8 entry `+0x14` | down (if on the table) | 19C9D8 ignores the black ball: no 19A8D5, the 8 is a normal ball |
+| same | balls 10-15 entries `+0x10` | on the 8 (if solid/stripe) | the "off the table" message is no longer "STRIPE" |
+| each tick while bit 27 (shot in motion) | game `+0xDC` | bits 5/6 by the 9-ball ruling of the shot so far | 1775F9 passes / keeps the turn and gives ball in hand by them |
+| the 9 down, legal so far | game `+0xEC`, then `+0xA4` | the shooter's index, 1 | the script's own "legal 8" end; bit 5 kept clear so 19AB16 does not hand the win over |
+| a foul after that, before the balls stop | game `+0xA4`, `+0xEC` | 0, the old winner | the game goes on; the plugin re-spots the 9 |
+
+Checks before any write: program hash `0x9EDAAB12`; 12 code windows (`kSigs`: the pocket dispatch, the
+group check, the bit 18 skips, the bit 5/6 tests, the rest check, the end cells) byte for byte; the
+layout (`readView`): both players of one type pointing back at the game, the shooter one of them, groups
+among the four, indexes distinct, game over 0/1, kind 8-ball, 16 ball entries of a plausible size,
+every group and state one the script uses. Each write is a compare-and-swap from the value just read.
+`tests\rules_test.cpp` decodes the windows and checks their meaning, and runs the checks and writes on
+a model of the objects.
+
+Not proven offline: that the HUD reads well with both players open all game; that the script's
+"move cue ball" follows bit 5 in every case (seen for its own fouls in 1.2.1); that nothing else reads
+the 8's entry in a way that matters (its ball tracker may show the 8 down); the exact frame order of the
+plugin's tick against the script's rest check.
+
 ## Not known
 
-- Where the pool script (`0x9EDAAB12`) keeps turn, groups, fouls, "off the table" and the end of the
-  game. The program's bytecode was not dumped yet; `trap = 1` (or `rules = 1`) in 1.5.0 dumps it and
-  snapshots its state at every event, which should settle it in one session.
+- Whether the 1.6.0 takeover holds in the game in every case (see the section above).
 - Whether the run state's `+0x90` points at the last pushed cell or just past it (the intercept accepts
   both); whether the ped argument tells the player's shots from the computer's.
 - Which `vise.gameui` notice kind the game draws at the bottom centre.

@@ -53,4 +53,53 @@ inline bool enterAt(const uint8_t* at, int& args, int& locals) {
     return true;
 }
 
+
+// 1.6.0: enough of the instruction set to walk the windows of the pool program the rules takeover relies on
+// (src\takeover.hpp kSigs). Operand byte counts from tools\opcodes.json; -1 for a handler not listed here.
+inline int operandBytes(uint16_t h) {
+    switch (h) {
+        case 2: case 3: case 13: case 14: case 24: case 33: case 34: case 41: case 144: case 155:
+        case 201: case 241: case 246: case 288:
+            return 0;
+        case 12: case 23: case 32: case 51: case 57: case 61: case 62: case 65: case 84: case 99: case 101:
+        case 160: case 163:
+            return 1;
+        case 404: case 407: case 408:
+            return 2;
+        case 46: case 136: case 159: case 162: case 165: case 169: case 177:
+            return 4;
+        case 133:
+            return 5;
+        default:
+            return -1;
+    }
+}
+
+struct Insn {
+    uint16_t h = 0;   // handler
+    int len = 0;      // operand bytes
+    uint8_t d[8] = {};
+    uint32_t u32() const { return static_cast<uint32_t>(d[0] | d[1] << 8 | d[2] << 16 | static_cast<uint32_t>(d[3]) << 24); }
+    uint16_t u16() const { return static_cast<uint16_t>(d[0] | d[1] << 8); }
+    // a jump's target, from the instruction's own offset `pos` (the target is the operand start plus the offset)
+    int64_t target(int64_t pos) const {
+        int64_t off = len == 1 ? static_cast<int8_t>(d[0]) : static_cast<int32_t>(u32());
+        return pos + 2 + off;
+    }
+    uint32_t callee() const { return static_cast<uint32_t>(d[1] | d[2] << 8 | d[3] << 16 | static_cast<uint32_t>(d[4]) << 24); }
+};
+
+// The instruction at `at` (avail bytes there). False: an unknown handler or not enough bytes.
+inline bool decodeAt(const uint8_t* at, int avail, Insn& out) {
+    if (avail < 2) return false;
+    out = Insn{};
+    out.h = handlerOf(static_cast<uint16_t>(at[0] | at[1] << 8));
+    out.len = operandBytes(out.h);
+    if (out.len < 0 || avail < 2 + out.len) return false;
+    uint8_t raw[8] = {};
+    for (int i = 0; i < out.len; i++) raw[i] = at[2 + i];
+    operands(raw, out.d);
+    return true;
+}
+
 }  // namespace nb::bc

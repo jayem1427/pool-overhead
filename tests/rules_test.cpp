@@ -9,6 +9,7 @@
 #include "../src/bytecode.hpp"
 #include "../src/intercept.hpp"
 #include "../src/rules.hpp"
+#include "../src/takeover.hpp"
 
 using namespace nb;
 
@@ -53,6 +54,88 @@ static TableState nineBallTable() {
         t.pocket[i] = -1;
     }
     return t;
+}
+
+// ---- 1.6.0: a model of the pool script's objects for src\takeover.hpp ----------------------------------------
+struct FakeMem {
+    static constexpr uint64_t kBase = 0x10000000;
+    std::vector<uint8_t> m = std::vector<uint8_t>(0x4000, 0);
+    bool rd(uint64_t a, void* out, size_t n) const {
+        if (a < kBase || a + n > kBase + m.size()) return false;
+        memcpy(out, m.data() + (a - kBase), n);
+        return true;
+    }
+    template <class T>
+    void put(uint64_t a, T v) { memcpy(m.data() + (a - kBase), &v, sizeof(v)); }
+    template <class T>
+    T get(uint64_t a) const {
+        T v{};
+        memcpy(&v, m.data() + (a - kBase), sizeof(v));
+        return v;
+    }
+    void apply(const take::Write& w) {
+        if (w.width == 1) put<uint8_t>(w.addr, static_cast<uint8_t>(w.now));
+        else put<uint32_t>(w.addr, w.now);
+    }
+};
+// you, the opponent, the game, the settings, the ball array; as the 8-ball dump of 1.5.1 had them before the break
+struct FakeGame {
+    FakeMem mem;
+    uint64_t you = FakeMem::kBase + 0x100, opp = FakeMem::kBase + 0x500, game = FakeMem::kBase + 0x900, settings = FakeMem::kBase + 0xC00,
+             balls = FakeMem::kBase + 0xE00;
+    uint32_t size = 0x20;
+    FakeGame() {
+        for (uint64_t p : {you, opp}) {
+            mem.put<uint64_t>(p, 0x258024B000ull);  // the player type
+            mem.put<uint64_t>(p + take::kPlayerGame, game);
+            mem.put<int32_t>(p + take::kPlayerGroup, take::kOpen);
+        }
+        mem.put<uint8_t>(you + take::kPlayerIndex, 0);
+        mem.put<uint8_t>(opp + take::kPlayerIndex, 1);
+        mem.put<uint64_t>(game, 0x258024B2D0ull);
+        mem.put<uint64_t>(game + take::kGameOpponent, opp);
+        mem.put<uint64_t>(game + take::kGameShooter, you);
+        mem.put<uint64_t>(game + take::kGameYou, you);
+        mem.put<uint32_t>(game + take::kGameFlags, 0x28828800u);  // the 8-ball dump's flags at the first shot
+        mem.put<uint8_t>(game + take::kGameOver, 0);
+        mem.put<int32_t>(game + take::kGameWinner, -1);
+        mem.put<uint64_t>(game + take::kGameSettings, settings);
+        mem.put<uint64_t>(settings, 0x25802685C8ull);
+        mem.put<uint64_t>(settings + take::kSettingsBalls, balls);
+        mem.put<int32_t>(settings + take::kSettingsKind, take::kKind8Ball);
+        mem.put<uint32_t>(balls + take::kArrCount, kBalls);
+        mem.put<uint32_t>(balls + take::kArrSize, size);
+        for (int i = 0; i < kBalls; i++) {
+            int32_t g = i == 0 ? take::kCueGroup : i == 8 ? take::kOnThe8 : i < 8 ? take::kSolids : take::kStripes;
+            mem.put<int32_t>(entry(i) + take::kEntryGroup, g);
+            mem.put<int32_t>(entry(i) + take::kEntryState, take::kOnTable);
+        }
+    }
+    uint64_t entry(int i) const { return balls + take::kArrData + static_cast<uint64_t>(i) * size; }
+    const char* view(take::View& v, uint64_t self = 0) const {
+        char why[160];
+        return take::readView([this](uint64_t a, void* out, size_t n) { return mem.rd(a, out, n); }, self ? self : you, v, why, sizeof(why));
+    }
+};
+
+// Walks a signature's bytes as instructions. False if any is unknown or the walk does not end on the last byte.
+static bool walkSig(const take::CodeSig& sig, std::vector<bc::Insn>& out, std::vector<uint32_t>& at) {
+    out.clear();
+    at.clear();
+    int p = 0;
+    while (p < sig.n) {
+        bc::Insn i;
+        if (!bc::decodeAt(sig.bytes + p, sig.n - p, i)) return false;
+        out.push_back(i);
+        at.push_back(sig.off + p);
+        p += 2 + i.len;
+    }
+    return p == sig.n;
+}
+static const take::CodeSig* sigNamed(const char* what) {
+    for (const auto& s : take::kSigs)
+        if (strcmp(s.what, what) == 0) return &s;
+    return nullptr;
 }
 
 int main() {
@@ -532,6 +615,213 @@ int main() {
         // The plan the plugin makes for this table reaches the 3 first.
         ShotChoice c = chooseShot(p.table.pos, p.table.on, 3);
         CHECK(c.kind != kShotNone && firstContact(p.table.pos, p.table.on, c.heading) == 3);
+    }
+
+
+    // --- 1.6.0: the pool program's real bytes (src\takeover.hpp kSigs, from prog_9EDAAB12_code.bin) ---
+    {
+        std::vector<bc::Insn> in;
+        std::vector<uint32_t> at;
+        for (const auto& sig : take::kSigs) CHECK(walkSig(sig, in, at));
+        // 19C9D8: push arg0; ld.ptr +0x218 (settings); ld.ptr +0x30 (balls); push arg1; index; ldr.i32 +0x14 (state);
+        // push 0xF1434A31; jeq past the RETURN
+        CHECK(walkSig(*sigNamed("pocket: only balls on the table"), in, at) && in.size() == 8);
+        CHECK(in[0].h == 2 && in[1].h == 408 && in[1].u16() == 0x218 && in[2].h == 62 && in[2].d[0] == 0x30 && in[3].h == 3 && in[4].h == 155);
+        CHECK(in[5].h == 84 && in[5].d[0] == 0x14 && in[6].h == 46 && static_cast<int32_t>(in[6].u32()) == take::kOnTable);
+        CHECK(in[7].h == 165 && in[7].target(at[7]) == 0x19CA19);
+        // ... ball 8 to 19A8D5
+        CHECK(walkSig(*sigNamed("pocket: ball 8 ends the game"), in, at) && in.size() == 6);
+        CHECK(in[3].h == 14 && in[4].h == 41 /* push 8 */ && in[5].h == 165 && in[5].target(at[5]) == 0x19CDCF);
+        CHECK(walkSig(*sigNamed("pocket: the call of 19A8D5"), in, at) && in.size() == 2 && in[1].h == 133 && in[1].callee() == 0x19A8D5);
+        // 14FE71: ball group (ldr.i32 +0x10) == shooter's group (ld.ptr +0x160, ld.i32 +0x160), or the shooter open
+        CHECK(walkSig(*sigNamed("pot: group check"), in, at) && in.size() == 15);
+        CHECK(in[5].h == 84 && in[5].d[0] == 0x10 && in[7].h == 408 && in[7].u16() == 0x160 && in[8].h == 407 && in[8].u16() == 0x160);
+        CHECK(in[9].h == 165 && in[13].h == 46 && static_cast<int32_t>(in[13].u32()) == take::kOpen && in[14].h == 169 && in[14].target(at[14]) == 0x150031);
+        // bit tests: push 1<<n; pop loc; self.i32 +0xD4 (flags at raw +0xDC); and; eq; branch
+        auto bitTest = [&](const char* what, int bit, uint16_t branch, int64_t target) {
+            return walkSig(*sigNamed(what), in, at) && in[0].h == 51 && in[0].d[0] == bit && in[2].h == 61 && in[2].d[0] + 8 == take::kGameFlags &&
+                   in[4].h == 288 && in[6].h == 201 && in[7].h == branch && in[7].target(at[7]) == target;
+        };
+        CHECK(bitTest("groups: bit 18 skips the assignment", 18, 162, 0x150CE9));  // jnz to the RETURN
+        CHECK(bitTest("open table: bit 18 returns", 18, 160, 0x102CDD) && in[8].h == 144);  // jz over the RETURN
+        CHECK(bitTest("turn: bit 5 foul", 5, 159, 0x177C72));      // not a foul: to the bit 6 test
+        CHECK(bitTest("turn: bit 6 keeps the table", 6, 159, 0x1784ED));  // not a legal pot: the miss path
+        CHECK(bitTest("end: a foul hands the win over", 5, 160, 0x19ABB0));
+        CHECK(in[10].h == 133 && in[10].callee() == 0x02B494 && in[11].h == 404 && in[11].u16() + 8 == take::kPlayerIndex && in[12].h == 101 &&
+              in[12].d[0] + 8 == take::kGameWinner);
+        // 19382B at rest: max speed (+0xB8) > 0.005f: still moving; game over (ld.u8 +0x9C) set: no ruling; else clear bit 27, call 19C518
+        CHECK(walkSig(*sigNamed("rest: game over checked first"), in, at));
+        CHECK(in[0].h == 61 && in[0].d[0] == 0xB8 && in[1].h == 46 && in[1].u32() == 0x3BA3D70A && in[2].h == 177);
+        CHECK(in[4].h == 57 && in[4].d[0] + 8 == take::kGameOver && in[5].h == 163 && in[5].target(at[5]) == 0x193C24);
+        CHECK(in[7].h == 65 && in[7].d[0] + 8 == take::kGameFlags && in[10].h == 241 && in[11].h == 46 && in[11].u32() == ~take::kInMotion && in[12].h == 288 && in[13].h == 246);
+        CHECK(in.back().h == 133 && in.back().callee() == 0x19C518);
+        // the legal-8 path's two cells: winner (st.i32 +0xE4) = shooter (ld.ptr +0x160) index (ld.u8 +0x258); game over (st.u8 +0x9C) = 1
+        CHECK(walkSig(*sigNamed("end: winner cell"), in, at) && in.size() == 5);
+        CHECK(in[2].h == 408 && in[2].u16() + 8 == take::kGameShooter && in[3].h == 404 && in[3].u16() + 8 == take::kPlayerIndex && in[4].h == 101 &&
+              in[4].d[0] + 8 == take::kGameWinner);
+        CHECK(walkSig(*sigNamed("end: game over cell"), in, at) && in[1].h == 34 && in[2].h == 99 && in[2].d[0] + 8 == take::kGameOver && in[3].h == 144);
+        // checkCode: all match on the bytes themselves, a changed byte is found
+        std::vector<uint8_t> code(0x1A0000, 0);
+        for (const auto& sig : take::kSigs) memcpy(code.data() + sig.off, sig.bytes, sig.n);
+        auto crd = [&](uint64_t a, void* out, size_t n) {
+            if (a < 0x1000 || a - 0x1000 + n > code.size()) return false;
+            memcpy(out, code.data() + (a - 0x1000), n);
+            return true;
+        };
+        CHECK(take::checkCode(crd, 0x1000) == -1);
+        code[take::kSigs[3].off + 5] ^= 1;
+        CHECK(take::checkCode(crd, 0x1000) == 3);
+    }
+
+    // --- 1.6.0: the objects' layout, the base writes ---
+    {
+        FakeGame g;
+        take::View v;
+        CHECK(g.view(v) == nullptr);
+        CHECK(v.game == g.game && v.player[0] == g.you && v.player[1] == g.opp && v.shooterSide() == 0 && v.index[1] == 1);
+        CHECK(g.view(v, g.opp) == nullptr && v.shooterSide() == 0);  // the computer's hit finds the same game
+        take::Write w[8];
+        int n = take::planBase(v, w, 8);
+        CHECK(n == 8);  // bit 18, ball 8, six balls 10-15 (both groups already open)
+        for (int i = 0; i < n; i++) g.mem.apply(w[i]);
+        CHECK(g.view(v) == nullptr);
+        CHECK((v.flags & take::kGroupsOut) && (v.flags & ~take::kGroupsOut) == 0x28828800u);
+        CHECK(v.ball[8].state == take::kDown && v.ball[9].state == take::kOnTable && v.ball[9].group == take::kStripes);
+        for (int i = 10; i < kBalls; i++) CHECK(v.ball[i].group == take::kOnThe8 && v.ball[i].state == take::kOnTable);
+        CHECK(take::planBase(v, w, 8) == 0);  // nothing more to write
+        // the script gave out groups after all (the 1.5.1 game: you stripes, the opponent solids): put back to open
+        g.mem.put<int32_t>(g.you + take::kPlayerGroup, take::kStripes);
+        g.mem.put<int32_t>(g.opp + take::kPlayerGroup, take::kSolids);
+        CHECK(g.view(v) == nullptr && take::planBase(v, w, 8) == 2 && w[0].now == static_cast<uint32_t>(take::kOpen) && w[1].addr == g.opp + take::kPlayerGroup);
+        // an 8 the script already took as down is left as it is
+        g.mem.put<int32_t>(g.entry(8) + take::kEntryState, take::kDown);
+        g.mem.put<int32_t>(g.you + take::kPlayerGroup, take::kOpen);
+        g.mem.put<int32_t>(g.opp + take::kPlayerGroup, take::kOpen);
+        CHECK(g.view(v) == nullptr && take::planBase(v, w, 8) == 0);
+    }
+    {   // every layout check stands down on its own
+        struct Case {
+            const char* what;
+            void (*spoil)(FakeGame&);
+        };
+        const Case cases[] = {
+            {"kind", [](FakeGame& g) { g.mem.put<int32_t>(g.settings + take::kSettingsKind, static_cast<int32_t>(0x5C3F6CAF)); }},
+            {"back pointer", [](FakeGame& g) { g.mem.put<uint64_t>(g.opp + take::kPlayerGame, g.settings); }},
+            {"type", [](FakeGame& g) { g.mem.put<uint64_t>(g.opp, 0x1234ull); }},
+            {"group", [](FakeGame& g) { g.mem.put<int32_t>(g.you + take::kPlayerGroup, 7); }},
+            {"index", [](FakeGame& g) { g.mem.put<uint8_t>(g.opp + take::kPlayerIndex, 0); }},
+            {"shooter", [](FakeGame& g) { g.mem.put<uint64_t>(g.game + take::kGameShooter, g.settings); }},
+            {"count", [](FakeGame& g) { g.mem.put<uint32_t>(g.balls + take::kArrCount, 15); }},
+            {"size", [](FakeGame& g) { g.mem.put<uint32_t>(g.balls + take::kArrSize, 4); }},
+            {"state", [](FakeGame& g) { g.mem.put<int32_t>(g.entry(5) + take::kEntryState, 99); }},
+            {"over", [](FakeGame& g) { g.mem.put<uint8_t>(g.game + take::kGameOver, 7); }},
+            {"same players", [](FakeGame& g) { g.mem.put<uint64_t>(g.game + take::kGameOpponent, g.you); }},
+            {"no game", [](FakeGame& g) { g.mem.put<uint64_t>(g.you + take::kPlayerGame, 0); }},
+        };
+        for (const Case& c : cases) {
+            FakeGame g;
+            c.spoil(g);
+            take::View v;
+            const char* why = g.view(v);
+            CHECK(why != nullptr);
+            if (!why) printf("  (layout case '%s' was not caught)\n", c.what);
+        }
+        FakeGame g;
+        take::View v;
+        char why[160];
+        CHECK(take::readView([&](uint64_t a, void* out, size_t n) { return g.mem.rd(a, out, n); }, g.settings, v, why, sizeof(why)) != nullptr);
+    }
+
+    // --- 1.6.0: the turn bits and the end ---
+    {
+        const uint32_t other = 0x28868A00u;  // bits the takeover must keep (bit 18 among them)
+        Ruling r;
+        CHECK(take::verdictFlags(other | take::kFoul | take::kLegalPot, r) == other);  // nothing to rule: both cleared
+        r.valid = true;
+        CHECK(take::verdictFlags(other | take::kLegalPot, r) == other);  // legal, nothing down: the turn passes
+        r.keepsTurn = true;
+        CHECK(take::verdictFlags(other | take::kFoul, r) == (other | take::kLegalPot));
+        r.foul = true;
+        r.keepsTurn = false;
+        CHECK(take::verdictFlags(other | take::kLegalPot, r) == (other | take::kFoul));
+        r.foul = false;
+        r.win = true;
+        CHECK(take::verdictFlags(other | take::kFoul, r) == (other | take::kLegalPot));  // no bit 5 at the end: 19AB16 would hand the win over
+
+        take::EndWrite e = take::planEnd(r, false, 0, -1, 1, -1);
+        CHECK(e.write && e.over == 1 && e.winner == 1);
+        CHECK(!take::planEnd(r, true, 1, 1, 1, -1).write);  // already so
+        Ruling f;
+        f.valid = true;
+        f.foul = true;
+        f.respotNine = true;
+        e = take::planEnd(f, true, 1, 1, 1, -1);  // a scratch after the 9 went down: taken back
+        CHECK(e.write && e.over == 0 && e.winner == -1);
+        CHECK(!take::planEnd(f, false, 1, 0, 1, -1).write);  // a game over the takeover did not set is not touched
+        CHECK(!take::planEnd(f, false, 0, -1, 1, -1).write);
+    }
+    {   // the shots of the complaint, ruled by 9-ball: the turn bits follow
+        TableState b = nineBallTable();
+        {   // the 1 first, the 7 goes in: legal, keeps the table (bit 6), whoever shoots
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[7][40], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[7] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.keepsTurn && !r.foul && take::verdictFlags(0, r) == take::kLegalPot);
+        }
+        {   // a solid first while the 1 is on: foul (bit 5), even with a ball down
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 3);
+            put(s.rec[3][40], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[3] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.foul && r.wrongBall && take::verdictFlags(take::kLegalPot, r) == take::kFoul);
+        }
+        {   // the 8 is a normal ball: the 1 first, the 8 down: keeps the table
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[8][45], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[8] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.keepsTurn && !r.win && take::verdictFlags(0, r) == take::kLegalPot);
+        }
+        {   // a combination on the 9: the 1 first, the 9 down: the win; game over and the shooter as winner
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[9][50], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[9] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.win);
+            take::EndWrite e = take::planEnd(r, false, 0, -1, 0, -1);
+            CHECK(e.write && e.over == 1 && e.winner == 0);
+        }
+        {   // the 9 with a scratch: foul, the 9 back up, no game over
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[9][50], 0, kEvPocket, -1);
+            put(s.rec[0][55], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[9] = false;
+            a.on[0] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.foul && r.scratch && r.respotNine && !r.win);
+            CHECK(!take::planEnd(r, false, 0, -1, 0, -1).write);
+            CHECK(take::verdictFlags(0, r) == take::kFoul);
+        }
+        {   // the break: the 1 first, the 9 in: the win on the break
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[2][20], 0, kEvCushion, 0);
+            put(s.rec[9][58], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[9] = false;
+            CHECK(rule(plain, b, a, s.facts()).win);
+        }
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);

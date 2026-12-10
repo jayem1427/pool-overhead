@@ -339,6 +339,97 @@ void intercept(const RunInfo& ri, const NativeCtx& nc) {
     g_ic[idx & (kIcRing - 1)] = r;
 }
 
+// ---- the rules takeover (1.6.0, [rules] rules = 1): the base writes at each hit -------------------------------
+// At MISC::_HIT_POOL_CUE_BALL by the pool program in a 9-ball game (the tick says so through g_rulesNine), before
+// the shot moves a ball: the program's code is checked against nb::take::kSigs (once per code start), the game is
+// read from the hitting player (nb::take::readView checks its layout), and the base cells are written
+// (nb::take::planBase): both groups open, bit 18, ball 8 a normal ball, 10-15 not stripes. Each write is a
+// compare-and-swap from the value just read. The tick logs every record.
+struct RulesRec {
+    ULONGLONG ms;
+    bool ok;               // the checks held (the writes below were tried)
+    const char* why;       // why not
+    char detail[160];
+    uint64_t self, game, code;
+    int nWrites;
+    nb::take::Write writes[8];
+    bool done[8];
+};
+constexpr int kRulesRing = 16;
+bool g_rulesOn;                 // the ini: [rules] rules = 1
+volatile LONG g_rulesNine;      // the tick: this is a 9-ball game the takeover may act in
+uint64_t g_rulesCodeOk;         // the code start whose signatures matched (0 none yet)
+uint64_t g_rulesCodeBad;        // ... or did not
+int g_rulesBadSig = -1;
+RulesRec g_rr[kRulesRing];
+volatile LONG g_rrHead;
+LONG g_rrRead;
+
+// One cell, compare-and-swap from `was` to `now`. False: it held another value, or it could not be written.
+bool rulesPut(uint64_t a, int width, uint32_t was, uint32_t now) {
+    if (a < 0x10000 || a > 0x7FFFFFFFFFFFull) return false;
+    __try {
+        if (width == 1)
+            return static_cast<uint8_t>(_InterlockedCompareExchange8(reinterpret_cast<volatile char*>(a), static_cast<char>(now),
+                                                                      static_cast<char>(was))) == static_cast<uint8_t>(was);
+        return static_cast<uint32_t>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(a), static_cast<LONG>(now),
+                                                                static_cast<LONG>(was))) == was;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+auto g_vrdFn = [](uint64_t a, void* out, size_t n) { return vrd(a, out, n); };
+
+// The signatures of the program at `code`. -1 all match; else the first that does not.
+int rulesCode(uint64_t code) {
+    if (code && code == g_rulesCodeOk) return -1;
+    if (code && code == g_rulesCodeBad) return g_rulesBadSig;
+    int bad = nb::take::checkCode(g_vrdFn, code);
+    if (bad < 0) g_rulesCodeOk = code;
+    else {
+        g_rulesCodeBad = code;
+        g_rulesBadSig = bad;
+    }
+    return bad;
+}
+
+void rulesAtHit(const RunInfo& ri) {
+    RulesRec r{};
+    r.ms = GetTickCount64();
+    r.self = ri.self;
+    r.code = ri.code;
+    r.why = nullptr;
+    if (ri.reg < 0) r.why = "not called by a script";
+    else if (ri.hash != nb::take::kPoolProgram) r.why = "not the pool program";
+    else {
+        int bad = rulesCode(ri.code);
+        if (bad >= 0) {
+            r.why = "the pool program's code differs from build 1.0.2.1";
+            sprintf_s(r.detail, "signature '%s' at code+0x%X", nb::take::kSigs[bad].what, nb::take::kSigs[bad].off);
+        }
+    }
+    nb::take::View v;
+    if (!r.why) r.why = nb::take::readView(g_vrdFn, ri.self, v, r.detail, sizeof(r.detail));
+    r.game = v.game;
+    r.ok = r.why == nullptr;
+    if (r.ok) {
+        r.nWrites = nb::take::planBase(v, r.writes, 8);
+        for (int i = 0; i < r.nWrites; i++) r.done[i] = rulesPut(r.writes[i].addr, r.writes[i].width, r.writes[i].was, r.writes[i].now);
+    }
+    LONG idx = InterlockedIncrement(&g_rrHead) - 1;
+    g_rr[idx & (kRulesRing - 1)] = r;
+}
+
+// The records since the last call (oldest first).
+int rulesDrain(RulesRec* out, int room) {
+    LONG head = g_rrHead;
+    if (head - g_rrRead > kRulesRing) g_rrRead = head - kRulesRing;
+    int n = 0;
+    while (g_rrRead < head && n < room) out[n++] = g_rr[g_rrRead++ & (kRulesRing - 1)];
+    return n;
+}
+
 LONG CALLBACK onException(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = ep->ContextRecord;
@@ -365,7 +456,7 @@ LONG CALLBACK onException(EXCEPTION_POINTERS* ep) {
     findRun(regs, ri);
     NativeCtx nc;
     readCtx(c->Rcx, nc);  // each of the four handlers takes its context in rcx
-    if (g_resOn && ri.reg >= 0) {
+    if ((g_resOn || g_rulesOn) && ri.reg >= 0) {
         LONG e = InterlockedIncrement(&g_evHead) - 1;
         Ev& ev = g_ev[e & (kEvRing - 1)];
         ev.seq = 0;
@@ -378,6 +469,7 @@ LONG CALLBACK onException(EXCEPTION_POINTERS* ep) {
         ev.seq = e + 1;
     }
     if (slot == 0 && g_icOn) intercept(ri, nc);  // after the event: the event keeps the script's own arguments
+    if (slot == 0 && g_rulesOn && g_rulesNine) rulesAtHit(ri);
     if (!g_resOn) return EXCEPTION_CONTINUE_EXECUTION;
     uint64_t caller = 0;
     vrd(c->Rsp, &caller, 8);
@@ -556,7 +648,7 @@ bool checkTargets() {
     return true;
 }
 
-bool wanted() { return g_resOn || g_icWanted; }
+bool wanted() { return g_resOn || g_icWanted || g_rulesOn; }
 
 void arm(const char* when) {
     if (!wanted() || g_state == 2 || g_mem != kMemOk || !g_base) return;
@@ -623,9 +715,9 @@ void arm(const char* when) {
     bool first = g_state == 0;
     g_state = 1;
     if (first) g_armedAt = GetTickCount64();
-    logf("trap: armed (%s; %s%s%s): %d thread(s), breakpoints set on %d, already on %d, %d with other debug registers in use (left alone), "
+    logf("trap: armed (%s; %s%s%s%s): %d thread(s), breakpoints set on %d, already on %d, %d with other debug registers in use (left alone), "
          "%d failed; %d script thread object(s) known; handlers %s, %s, %s, %s",
-         when, g_resOn ? "research" : "", g_resOn && g_icOn ? " and " : "", g_icOn ? "intercept" : "", g_job.threads, g_job.changed,
+         when, g_resOn ? "research " : "", g_icOn ? "intercept " : "", g_rulesOn ? "rules" : "", "", g_job.threads, g_job.changed,
          g_job.already, g_job.conflicts, g_job.failed, static_cast<int>(g_nThreads), where(g_addr[0]).c_str(), where(g_addr[1]).c_str(),
          where(g_addr[2]).c_str(), where(g_addr[3]).c_str());
     if (first && g_job.changed == 0) standDown("no thread took the breakpoints");
@@ -1057,8 +1149,8 @@ void drainEvents() {
         if (e.seq != g_evRead + 1) break;  // still being written
         Ev copy = e;
         g_evRead++;
-        if (copy.ri.hash) dumpProgram(copy.ri);
-        watchFrom(copy);
+        if (g_resOn && copy.ri.hash) dumpProgram(copy.ri);
+        if (g_resOn) watchFrom(copy);
         long long off = copy.ri.code && copy.ri.ip >= copy.ri.code ? static_cast<long long>(copy.ri.ip - copy.ri.code) : -1;
         if (copy.slot == 0 || copy.slot == 1) {
             logf("trap: %s from 0x%08X code+0x%llX: %s | self 0x%llX", kTargets[copy.slot].name, copy.ri.hash, off,
@@ -1098,7 +1190,7 @@ void tick(ULONGLONG now) {
         report(g_processed, g_ring[g_processed]);
         g_processed++;
     }
-    if (g_resOn) drainEvents();
+    if (g_resOn || g_rulesOn) drainEvents();
     if (g_state == 1 && ((g_rearms == 0 && now - g_armedAt > 10000) || (g_rearms == 1 && now - g_armedAt > 60000))) {
         g_rearms++;
         arm(g_rearms == 1 ? "again after 10 s, for new threads" : "again after 60 s, for new threads");

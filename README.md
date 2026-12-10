@@ -5,10 +5,34 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.5.0).** The 1.4.0 trap ran in one game: the pool script's `MISC::_HIT_POOL_CUE_BALL` call
-was found in program `0x9EDAAB12` (bytecode offset `0x17AF69`, one call per shot), and the bytecode
-around it now decodes cleanly (`tools\opcodes.json` has every instruction's length, `tools\natives.json`
-names 6851 native handlers). 1.5.0:
+**Status (1.6.0).** The 1.5.1 trap dumped the pool program (`0x9EDAAB12`) and watched its state in an
+8-ball and a 9-ball game; with its bytecode decoded, the script's rule variables are mapped (the map is in
+`docs\game-notes.md`). 1.6.0:
+
+- **The rules takeover (`[rules] rules = 1`, now on by default) makes the pool script play 9-ball** in
+  9-ball games. It writes a handful of the script's own cells, never its code:
+  - at every hit and while the balls rest: both players' group to "open" and the script's "groups given
+    out" bit, so no groups are ever assigned and no shot is a wrong-group foul; the black 8's entry in the
+    script's ball table to "down", so the script no longer ends the game when the 8 drops (the 8 is a
+    normal ball); the balls 10-15 (out of play) no longer marked as stripes, so no "STRIPE OFF TABLE";
+  - while the script has the shot in motion: its two turn bits by the 9-ball ruling of the shot so far:
+    a foul (the lowest ball not hit first, nothing hit, no cushion after the hit, the cue ball down) sets
+    the script's foul bit (it then passes the turn with ball in hand, as it does for its own fouls); a
+    legal shot with a ball down sets its "keep the table" bit; otherwise neither (the turn passes);
+  - when the 9 drops on a shot that is legal so far: the winner (the shooter's player index) and game
+    over, the same two cells the script's own "legal 8" path writes, so the script ends the game and
+    reports the right winner (`STAT_POOL_GAME_ENDED`); taken back if a foul follows before the balls
+    stop (the 9 is then put back on the foot spot, as before).
+  Before any write it checks the pool program (hash and 12 code windows, byte for byte) and the objects'
+  layout (both players, the game, the table settings, the 16-entry ball table, every value one the
+  script uses); every write is a compare-and-swap from the value just read and is logged (`rules:` lines
+  in `vise.log`). Any check that fails: it stands down for that game and the script plays 8-ball as
+  before. 8-ball games are never touched. Built and tested offline only: not seen in the game yet.
+- The objects are found through the hardware breakpoint on `MISC::_HIT_POOL_CUE_BALL` (the trap's, as
+  `ai_intercept`); `rules = 1` arms it on its own and also logs every `HIT` / `STAT` call.
+- `hud_kind` defaults to `toast`.
+
+1.5.0 / 1.5.1:
 
 - **The computer's shot is replaced before any ball moves** (`ai_intercept = 1`, default on with
   `ai_nine`). While the balls rest on the computer's turn the plugin works out its shot at the lowest
@@ -16,11 +40,8 @@ names 6851 native handlers). 1.5.0:
   on the native stops the call, and if the computer's own line would not reach the lowest ball first,
   the plugin writes its heading and power into the call's arguments (and a strike offset of 0). Every
   check must hold or the call is left alone and the 1.4 replay is still there. Not seen in the game yet.
-- **The rules takeover (`[rules] rules = 1`) is not in 1.5.0.** The pool script's variables for turn,
-  groups, fouls, "off the table" and the end of the game could not be mapped offline: the pool
-  program's bytecode was never dumped (1.1.0 dumped the other four pool programs). `rules = 1` writes
-  nothing; it turns on what maps them in one session: the trap now dumps the pool program whole and
-  snapshots the script's state at every shot, ruling and turn (`watch.txt`).
+- (1.5.0) `rules = 1` wrote nothing yet; it turned on the trap's program dump and state watch, which
+  mapped the variables 1.6.0 writes.
 - **Trap fixes:** callers are told apart by their bytecode position (1.4.0 merged them, and never wrote
   `STAT_POOL_GAME_ENDED`'s caller); each `HIT` and `STAT` call is logged with its arguments.
 
@@ -39,7 +60,7 @@ names 6851 native handlers). 1.5.0:
 - **Research:** `trap = 1` notes who calls four of the pool natives (hardware breakpoints, see
   [Research mode](#research-mode)).
 
-Turns, groups and the end of the game are still the game's 8-ball ones, see [Known limits](#known-limits).
+With `rules = 0`, turns, groups and the end of the game are the game's 8-ball ones, see [Known limits](#known-limits).
 
 ## What it does
 
@@ -97,7 +118,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
 3. Copy `scripts\nineball_hud.luau` into VISE's `scripts\` folder (beside `plugins\`; VISE loads the
    scripts there by itself). It shows the shot calls on screen; without it, use `hud_style = hint`.
-4. Start the game. `vise.log` shows `NineBall: 1.5.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
+4. Start the game. `vise.log` shows `NineBall: 1.6.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
    and `nineball_hud: NineBall's mailbox found at ...` once both are in.
 
 ## Settings (`NineBall.ini`)
@@ -113,13 +134,13 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `swap_8_and_9` | `0` | Workaround: the black 8-ball plays the 9, the striped 9 plays the 8 (see below) |
 | `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only |
 | `nineball` | `hud_style` | `luau` | `luau` = one of the game's notices, shown by `scripts\nineball_hud.luau`; `hint` = the game's hint box; `bottom` = the 1.3 try-out line (not readable); `prompt` = the 1.2 prompt line on your character; `log` = `vise.log` only |
-| `nineball` | `hud_kind` | `tip` | With `luau`: `tip`, `toast`, `banner`, `big`, `card`, or `cycle` (each call the next kind, its name in front) |
+| `nineball` | `hud_kind` | `toast` | With `luau`: `tip`, `toast`, `banner`, `big`, `card`, or `cycle` (each call the next kind, its name in front) |
 | `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
 | `nineball` | `enforce` | `1` | After a legal 9-ball shot, put the cue ball back where it stopped if the game moved it (below) |
 | `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball (above) |
 | `nineball` | `ai_intercept` | `1` | With `ai_nine`: replace the computer's shot inside the game's own call, before any ball moves (above); `0` = the 1.4 replay only |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
-| `rules` | `rules` | `0` | The rules takeover: not in 1.5.0; `1` only turns on the trap's program dump and state watch |
+| `rules` | `rules` | `1` | The rules takeover (1.6.0): in 9-ball games the pool script plays 9-ball (no groups, the 8 a normal ball, turns, fouls and the win by the 9-ball ruling); every write logged; `0` = the 1.5 behaviour |
 | `research` | `research` | `0` | `1` = research mode (below): a few `probe` lines per shot |
 | `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
 | `research` | `probe_cells` | `0x4415F0,...` | Offsets into the script region whose words the probe lines show |
@@ -139,8 +160,15 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 
 ## Known limits
 
-The plugin controls where the balls stand, reads what happened, and (with `ai_nine`) replays the
-computer's shot. It does not control the game's pool script, which still plays 8-ball underneath.
+With `rules = 1` (1.6.0) the points below about turns, groups, "STRIPE OFF TABLE" and the end are what
+the takeover addresses (not seen in the game yet). Its own limits: the turn bits are written every tick
+while the script has the shot in motion, so an event in the very frame the balls stop (a ball dropping
+as the last one comes to rest) can be missed; a ball driven off the table is not a 9-ball foul to the
+plugin (the script's own "off the table" foul bit is overwritten); the script's ball tracker may show the
+8 as down from the break (its entry is marked down so that the script does not end the game on it); the
+script's commentary may still name groups ("SOLID POCKETED"). The game's "illegal break" handling is the
+script's own. With `rules = 0`, the plugin controls where the balls stand, reads what happened, and (with
+`ai_nine`) replays the computer's shot, and the game's pool script plays 8-ball underneath.
 What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`):
 
 - **Turns are the game's.** It passes the turn by its 8-ball rules, whatever the 9-ball call says.
@@ -218,7 +246,7 @@ around the position, the script thread object). The breakpoints come off when th
 already in use are left alone; the plugin stays loaded until the game exits once the trap was armed. Its
 own replaced shots show up as a caller in `vise_core.dll` (VISE's native call).
 
-1.5.0 adds, with `trap = 1` (or `rules = 1`):
+1.5.0 adds, with `trap = 1` (in 1.5.0 also with `rules = 1`; from 1.6.0 `rules = 1` writes and no longer turns the research on):
 
 - `trap: HIT_POOL_CUE_BALL from 0x9EDAAB12 code+0x17AF69: sim .., heading .., power .., offset (..), ped ..`
   for every call, and the same for `STAT_POOL_GAME_ENDED`;
