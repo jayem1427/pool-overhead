@@ -13,8 +13,9 @@
 //             near_clip = 1.4   start drawing this far from the camera (past the lamp)
 //             key = 0           a keyboard virtual-key code that also works, 0 = none
 //             button = r3       r3 or l3
-//             table_models = 0x85D0327384C390FC   pool table models it works over (comma-separated,
-//                               64-bit model keys); any = every table-like object
+//             table_models = 0x85D0327384C390FC   pool table models taken without measuring (comma-
+//                               separated 64-bit model keys); any other table counts if it has a pool
+//                               table's size and shape; any = every table-like object
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -238,6 +239,44 @@ float angleGap(float a, float b) {
     return d > 3.1415927f ? 6.2831853f - d : d;
 }
 
+// How far the table's top reaches from its centre along (dx, dy): straight-down rays every 10 cm
+// until one finds nothing at the height of the surface (the floor is far below). Rails, balls and
+// the cue are on the table and count.
+float reach(const NativeHandle& me, float cx, float cy, float surface, float dx, float dy) {
+    vise::game::World world(g_inv);
+    float d = 0.0f;
+    for (float t = 0.1f; t <= 2.5f; t += 0.1f) {
+        float x = cx + dx * t, y = cy + dy * t;
+        auto hit = world.raycast(Vec3{x, y, surface + 0.3f}, Vec3{x, y, surface - 0.15f}, -1, me, 7);
+        if (!hit || !hit->hit) break;
+        d = t;
+    }
+    return d;
+}
+
+// A pool table: a model in table_models, or a top of pool-table size and shape (about 2.5 x 1.4 m
+// with its rails, twice as long as wide). Measured once per model and remembered.
+bool isPoolTable(const NativeHandle& me, const NativeHandle& obj, float cx, float cy, float surface, float heading) {
+    uint64_t model = call<uint64_t>(N::ENTITY::GET_ENTITY_MODEL, obj);
+    bool listed = false;
+    for (uint64_t m : g_tableModels) listed = listed || m == model;
+    static std::vector<std::pair<uint64_t, bool>> known;
+    for (auto& k : known)
+        if (k.first == model) return listed || k.second;
+    float fx = -sinf(heading), fy = cosf(heading);  // the model's forward axis
+    float a = reach(me, cx, cy, surface, fx, fy) + reach(me, cx, cy, surface, -fx, -fy);
+    float b = reach(me, cx, cy, surface, fy, -fx) + reach(me, cx, cy, surface, -fy, fx);
+    float len = a > b ? a : b, wid = a > b ? b : a;
+    bool pool = len >= 1.8f && len <= 3.4f && wid >= 0.9f && wid <= 2.0f && len >= wid * 1.5f && len <= wid * 2.6f;
+    if (known.size() < 256) known.emplace_back(model, pool);
+    // Measured even when listed, once, so the log shows what the measuring makes of a known table.
+    char msg[200];
+    sprintf_s(msg, "PoolOverhead: table model 0x%016llX measures %.1f x %.1f m: %s", static_cast<unsigned long long>(model),
+              len, wid, pool ? "a pool table" : listed ? "not pool-table shaped, but in table_models" : "not a pool table");
+    logLine(msg);
+    return listed || pool;
+}
+
 // A straight-down ray at (x, y) through the table surface. True with the table's
 // centre, surface height and heading when it hits an object whose origin is well
 // below the surface (a table, not a ball resting on it).
@@ -246,25 +285,6 @@ bool probeTable(const NativeHandle& me, float x, float y, float surface, float& 
     if (!hit || !hit->hit) return false;
     NativeHandle obj = hit->entity;
     if (!obj.valid() || hit->normal.z < 0.9f || !call<bool>(N::ENTITY::IS_ENTITY_AN_OBJECT, obj)) return false;
-    if (!g_anyTable) {
-        uint64_t model = call<uint64_t>(N::ENTITY::GET_ENTITY_MODEL, obj);
-        bool pool = false;
-        for (uint64_t m : g_tableModels) pool = pool || m == model;
-        if (!pool) {
-            // Say once per model, so another bar's pool table can be added to table_models.
-            static std::vector<uint64_t> told;
-            bool seen = false;
-            for (uint64_t m : told) seen = seen || m == model;
-            if (!seen && told.size() < 64) {
-                told.push_back(model);
-                char msg[160];
-                sprintf_s(msg, "PoolOverhead: not a pool table (model 0x%016llX); add it to table_models if it is one",
-                          static_cast<unsigned long long>(model));
-                logLine(msg);
-            }
-            return false;
-        }
-    }
     Vec3 o = call<Vec3>(N::ENTITY::GET_ENTITY_COORDS, obj, false);
     if (o.z > hit->coords.z - 0.3f) return false;  // a ball or something else lying on the table
     float ox = o.x - x, oy = o.y - y;
@@ -273,7 +293,7 @@ bool probeTable(const NativeHandle& me, float x, float y, float surface, float& 
     ty = o.y;
     tz = hit->coords.z;
     th = call<float>(N::ENTITY::GET_ENTITY_HEADING, obj);
-    return true;
+    return g_anyTable || isPoolTable(me, obj, tx, ty, tz, th);
 }
 
 bool findTable(const NativeHandle& me, float x, float y, float surface, float& tx, float& ty, float& tz, float& th) {
