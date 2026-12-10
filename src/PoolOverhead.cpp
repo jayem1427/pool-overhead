@@ -3,18 +3,18 @@
 // A VISE plugin (.asi in VISE's plugins\ folder, github.com/letilav0/VISE). Pressing R3
 // (DualSense, read straight from the pad's HID reports; or an Xbox pad's right-stick click
 // through XInput) while the game's own camera is looking down at a table puts a scripted camera
-// straight above the table, squared to its rails. It stays on, through shots, until R3 is
+// straight above the table, squared to its rails. Only over a pool table: anywhere else R3 does nothing. It stays on, through shots, until R3 is
 // pressed again or the player walks away from the table.
 //
 // Settings in PoolOverhead.ini beside the .asi (all optional):
 //   [camera]  height = 2.25     metres above the table surface
 //             table_fov = 48    field of view over a table that was found
-//             fov = 72          field of view when no table was found (centred on the aim)
 //             table_drop = 0.24 how far below the player's origin the table surface is
 //             near_clip = 1.4   start drawing this far from the camera (past the lamp)
-//             ahead = 0.5       no table found: centre this far past the aim point
 //             key = 0           a keyboard virtual-key code that also works, 0 = none
 //             button = r3       r3 or l3
+//             table_models = 0x85D0327384C390FC   pool table models it works over (comma-separated,
+//                               64-bit model keys); any = every table-like object
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -53,8 +53,10 @@ void logLine(const char* s) {
 }
 
 // ---- settings --------------------------------------------------------------
-float g_height = 2.25f, g_fov = 72.0f, g_tableFov = 48.0f, g_tableDrop = 0.24f, g_nearClip = 1.4f, g_ahead = 0.5f;
+float g_height = 2.25f, g_tableFov = 48.0f, g_tableDrop = 0.24f, g_nearClip = 1.4f;
 int g_key = 0;
+std::vector<uint64_t> g_tableModels{0x85D0327384C390FCull};  // the bar's pool table
+bool g_anyTable = false;
 BYTE g_dsMask = 0x80;          // DualSense buttons byte: L3 0x40, R3 0x80
 WORD g_xiMask = XINPUT_GAMEPAD_RIGHT_THUMB;
 
@@ -80,15 +82,22 @@ float iniFloat(const std::wstring& ini, const wchar_t* key, float def) {
 void loadSettings() {
     std::wstring ini = iniPath();
     g_height = iniFloat(ini, L"height", g_height);
-    g_fov = iniFloat(ini, L"fov", g_fov);
     g_tableDrop = iniFloat(ini, L"table_drop", g_tableDrop);
     g_tableFov = iniFloat(ini, L"table_fov", g_tableFov);
     g_nearClip = iniFloat(ini, L"near_clip", g_nearClip);
-    g_ahead = iniFloat(ini, L"ahead", g_ahead);
     g_key = GetPrivateProfileIntW(L"camera", L"key", 0, ini.c_str());
     wchar_t btn[16];
     GetPrivateProfileStringW(L"camera", L"button", L"r3", btn, 16, ini.c_str());
     if (_wcsicmp(btn, L"l3") == 0) { g_dsMask = 0x40; g_xiMask = XINPUT_GAMEPAD_LEFT_THUMB; }
+    wchar_t models[512];
+    GetPrivateProfileStringW(L"camera", L"table_models", L"", models, 512, ini.c_str());
+    if (_wcsicmp(models, L"any") == 0) {
+        g_anyTable = true;
+    } else if (models[0]) {
+        g_tableModels.clear();
+        for (wchar_t* ctx = nullptr, *t = wcstok_s(models, L", ", &ctx); t; t = wcstok_s(nullptr, L", ", &ctx))
+            if (uint64_t m = _wcstoui64(t, nullptr, 0)) g_tableModels.push_back(m);
+    }
 }
 
 // ---- DualSense stick click from HID input reports ------------------------------------
@@ -237,6 +246,25 @@ bool probeTable(const NativeHandle& me, float x, float y, float surface, float& 
     if (!hit || !hit->hit) return false;
     NativeHandle obj = hit->entity;
     if (!obj.valid() || hit->normal.z < 0.9f || !call<bool>(N::ENTITY::IS_ENTITY_AN_OBJECT, obj)) return false;
+    if (!g_anyTable) {
+        uint64_t model = call<uint64_t>(N::ENTITY::GET_ENTITY_MODEL, obj);
+        bool pool = false;
+        for (uint64_t m : g_tableModels) pool = pool || m == model;
+        if (!pool) {
+            // Say once per model, so another bar's pool table can be added to table_models.
+            static std::vector<uint64_t> told;
+            bool seen = false;
+            for (uint64_t m : told) seen = seen || m == model;
+            if (!seen && told.size() < 64) {
+                told.push_back(model);
+                char msg[160];
+                sprintf_s(msg, "PoolOverhead: not a pool table (model 0x%016llX); add it to table_models if it is one",
+                          static_cast<unsigned long long>(model));
+                logLine(msg);
+            }
+            return false;
+        }
+    }
     Vec3 o = call<Vec3>(N::ENTITY::GET_ENTITY_COORDS, obj, false);
     if (o.z > hit->coords.z - 0.3f) return false;  // a ball or something else lying on the table
     float ox = o.x - x, oy = o.y - y;
@@ -287,12 +315,7 @@ bool overheadPose(Vec3& pos, float& yaw) {
         g_useFov = g_tableFov;
         return true;
     }
-    // No table found: centre a little past the cue ball, along the aim, turned with the aim.
-    float hl = sqrtf(dx * dx + dy * dy);
-    if (hl > 0.01f) { hx += dx / hl * g_ahead; hy += dy / hl * g_ahead; }
-    pos = Vec3{hx, hy, surface + g_height};
-    g_useFov = g_fov;
-    return true;
+    return false;  // not over a pool table: R3 does nothing
 }
 
 void startOverhead(const Vec3& pos, float yaw) {
@@ -373,7 +396,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (const auto st = api.check(); st != VISE_OK) return st;
     if (g_host) return VISE_ERR_ALREADY_REGISTERED;
     if (!host->unregister_tick || !api.has_capability("script_tick")) return VISE_ERR_NOT_SUPPORTED;
-    if (const auto st = vise::fill_info(info, "PoolOverhead", "2.0.0", "jayem1427"); st != VISE_OK) return st;
+    if (const auto st = vise::fill_info(info, "PoolOverhead", "2.1.0", "jayem1427"); st != VISE_OK) return st;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&onTick), &g_module);
     loadSettings();

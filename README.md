@@ -23,7 +23,9 @@ under LarpCity v1.3.0 (Windows, NVIDIA), game build 1.0.2.1, with a DualSense ov
   rails are parallel to the screen, picking the landscape orientation that faces the way you look.
 - **The lamp.** Tables have a lamp hanging over them, so the camera sits above it with a near clip
   plane that hides it.
-- **Fallback.** If no table is found, the view centres a little past the cue ball, turned with your aim.
+- **Only at a pool table.** The table under your view has to be a known pool table model (`table_models`);
+  anywhere else R3 does nothing. `vise.log` names the model of any other table you try, so another bar's
+  pool table can be added.
 - **Only at a table.** It only switches when you're standing still and the game camera is looking
   down at a surface near you, and never while the minigame's own shot camera is on.
 
@@ -42,11 +44,10 @@ Version 1.x ran on ViceHook instead; its last ViceHook version is the commit bef
 |---|---|---|
 | `height` | `2.25` | Metres above the table surface |
 | `table_fov` | `48` | Field of view over a table it found (lower = closer) |
-| `fov` | `72` | Field of view of the fallback view |
 | `near_clip` | `1.4` | Nothing nearer the camera than this is drawn (hides the lamp) |
-| `ahead` | `0.5` | Fallback view: metres past the cue ball to centre on |
 | `table_drop` | `0.24` | How far the table surface is below the player's position |
 | `button` | `r3` | Which stick click toggles the view: `r3` or `l3` |
+| `table_models` | `0x85D0327384C390FC` | Pool table models it works over (64-bit model keys, comma-separated); `any` = any table |
 | `key` | `0` | Extra keyboard key as a virtual-key code (`0x43` = C), `0` = none |
 
 ## Build
