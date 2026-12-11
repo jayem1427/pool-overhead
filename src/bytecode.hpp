@@ -62,14 +62,16 @@ inline int operandBytes(uint16_t h) {
         case 201: case 241: case 246: case 288:
             return 0;
         case 12: case 23: case 32: case 51: case 57: case 61: case 62: case 65: case 84: case 99: case 101:
-        case 160: case 163:
+        case 115: case 160: case 163:
             return 1;
-        case 404: case 407: case 408:
+        case 367: case 404: case 407: case 408: case 436:
             return 2;
         case 46: case 136: case 159: case 162: case 165: case 169: case 177:
             return 4;
         case 133:
             return 5;
+        case 139:
+            return 6;
         default:
             return -1;
     }

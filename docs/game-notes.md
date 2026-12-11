@@ -367,7 +367,7 @@ first 8 bytes are its type).
   (code+0x17AF69). In the 8-ball session `0x283AF14B8` (you) and `0x283AF1178` (the opponent).
 - **Game** (0x268 bytes): player `+0x278`. `0x283C14B78` in the 8-ball session; the self of
   `STAT_POOL_GAME_ENDED` (code+0x19AC5F) and of the first-contact check (code+0x150E45).
-- **Table settings** (0x1A8 bytes): game `+0x220`; the same object as player `+0x270`.
+- **Table settings** (0x1A8 bytes): game `+0x220`; the same object as player `+0x268` (corrected in 1.7.0; 1.6 wrote `+0x270`).
 - **Ball table**: settings `+0x38`, a script array: `+0x08` count (16), `+0x10` entry size, entries from
   `+0x28` (handler 155 indexes it with a bounds check). Entry `+0x10` group, `+0x14` state.
 
@@ -382,13 +382,15 @@ first 8 bytes are its type).
 | game | `+0x0A4` | u8 | game over | watch: 0 -> 1 at the end of both games; read at code+0x193BF1 before the end-of-shot ruling |
 | game | `+0x0EC` | i32 | the winner's player index | -1 at the start; written by 19A8D5 (the 8 down) and 19AB16 (the end) |
 | game | `+0x0D4` | i32 | balls down in this visit | reset to 0 at each turn change |
+| game | `+0x1E4` | u32 | 19C518's wait timer (1 s, while the script's messages play) | registered at code+0x19C773 |
+| game | `+0x200` | u32 | the 30 s turn timer 1787F5 registers when it has ruled (a new handle each ruling) | registered at code+0x178927 |
 | player | `+0x168` | i32 | group: `0x69744F73` open, `0x9EF7DC81` solids, `0x72E737B3` stripes, `0x2A13D29A` on the 8 | watch: you open -> stripes and the opponent open -> solids at event 7 of the 8-ball game; the opponent -> on the 8 at event 64; both on the 8 at the end of the 9-ball game; written at 0x15086E/0x15088E/0x1508D7/0x1508F7 (15078B) |
 | player | `+0x138` | i32 | fouls | the 9-ball game ended 8 (you) / 1; +1 on the script's foul path |
 | player | `+0x140` | i32 | shots | +1 in the hit function (code+0x17AFFD) |
 | player | `+0x260` | u8 | player index | compared with PLAYER::GET_PLAYER_INDEX; copied to the winner cell |
 | settings | `+0x7C` | i32 | the game kind: `0x931B0408` 8-ball (also `0x5C3F6CAF`, `0x90AE36D7`: other modes) | 1.5.1 settings block: `0x931B0408`; 69 comparisons in the program |
 | ball entry | `+0x10` | i32 | the ball's group (as the player's, cue `0x5D613117`) | 14FE71 compares it with the shooter's group; 19A689 picks "CUE/SOLID/STRIPE OFF TABLE" by it |
-| ball entry | `+0x14` | i32 | `0xF1434A31` on the table, `0x31474B47` down, `0xC12C2C84` the 8 settled | 19C9D8 writes "down" when a ball drops and ignores balls not "on the table" |
+| ball entry | `+0x14` | i32 | `0xF1434A31` on the table, `0x31474B47` down, `0xC12C2C84` off the table ("settled off"; any ball) | 19C9D8 writes "down" when a ball drops and ignores balls not "on the table"; 19B8E9 at rest (code+0x19C1D9) writes "off the table" for a ball "on the table" outside the table's script area, then calls 19A689 (1.6 notes called this value "the 8 settled": wrong, corrected in 1.7.0) |
 
 ### What the script does with them (decoded)
 
@@ -440,9 +442,63 @@ Not proven offline: that the HUD reads well with both players open all game; tha
 the 8's entry in a way that matters (its ball tracker may show the 8 down); the exact frame order of the
 plugin's tick against the script's rest check.
 
+### 1.7.0: the review, checked against the bytecode
+
+Each point of the review of 1.6 was read again in the decoded program (code offsets below; the helper
+scripts' output, the three traps of 2026-12-10). Verdicts and what 1.7.0 does:
+
+- **F1 (verified, narrower than reported).** 19B8E9, when the balls stop: every ball "on the table" that
+  is outside `_IS_POINT_IN_SCRIPT_AREA` is set "off the table" (code+0x19C1D9) and 19A689(game, slot)
+  runs: bit 5 and "X OFF TABLE". The parked balls 10-15 were "on the table": a foul after the break in
+  both 9-ball traps (flags 0x28828800 -> 0x20828A20 at the first ruling, after a legal break). It hits
+  the first rest only (then they are "off the table"), i.e. the break. 19A689 picks the ball by slot,
+  so 1.6's group write (10-15 "on the 8") changed nothing. 1.7.0 sets their state to "off the table"
+  at the hit, and no longer writes their group. Only 1787F5 and 19AB16 read that state, and only for
+  ball 8: the 8 must never be set "off the table" (1787F5 then returns without ruling at all).
+- **F2 (verified).** 08E71C (first contact, at rest, after a legal break): the first ball's group is "on
+  the 8" and the shooter's is not: 150CF1, a foul (code+0x08E78B). The rack (1393EB) makes ball 8 "on the
+  8". 1.7.0 writes the 8's group "solids" (only from "on the 8"); an open shooter is then legal for any
+  first ball (code+0x08E7D6).
+- **F3 (verified).** The script rules in the frame bit 27 clears (19C518 calls 1787F5 at once) or up to
+  seconds later (19C518 waits on a 1 s timer at `+0x1E4` while messages play). 1.6 wrote bits 5/6 only
+  while bit 27 was set. 1.7.0 keeps a window open after the rest: every tick it writes the final 9-ball
+  bits until the script has ruled: the shooter changed, a new timer at `+0x200`, game over, or a cap
+  (1.5 s, 8 s while the wait timer runs). It logs the bits the script had.
+- **F4 (verified).** 1.6 counted a ball that left the bed without a pocket as potted; a jumped 9 was a
+  win, then 19A689 (bit 5) and 19AB16 gave that win to the other player. 1.7.0: a jumped ball is a foul
+  and stays off; a jumped 9 is spotted.
+- **F5 (verified; the 8 stays "down").** 19C9D8 sends slot 8 to 19A8D5 whatever its group: an 8 "on the
+  table" ends the game by 8-ball rules; "off the table" stops 1787F5. No state is both waited for by the
+  rest check (F02BBEC counts only balls "on the table") and ignored by the pocket. So the script does
+  not wait for a rolling 8: an 8 that drops after the script has ruled is logged `rules: LATE` (with a
+  notice). The cue ball placed by the game on top of the 8 (16BDA8 places clear of balls "on the table"
+  only) is moved off by the plugin.
+- **F6 (partly verified).** The plugin's re-spot already avoids the cue ball; the real problem is that the
+  re-spotted 9 stayed "down"/"off the table" to the script (placement, rest, AI ignore it). 1.7.0 sets it
+  "on the table" after the re-spot.
+- **F7 (verified).** 19382B (code+0x193AB4): more than 3500 ms into the computer's shot with bit 5 set,
+  `F124075(you, 1)` hands you the ball while the balls still move; 19B8E9 also readies the next shooter
+  from bits 5/6 while the balls slow down. 1.6 set bit 5 for "nothing hit yet" from the first tick. 1.7.0
+  writes fouls the rest of the shot can undo (nothing hit, no cushion, a bad break) only when the balls
+  are about to stop (largest speed of the script's balls < 0.10, nothing moved more than 3 mm since the
+  last tick); final fouls (scratch, wrong ball first, a ball off the table) at once.
+- **F8 (break).** The script's own break check (08E850) always calls the break legal in 9-ball (the 8 is
+  "down"); 1.7.0 adds the WPA rule to the plugin's ruling: a ball in or four object balls to a cushion.
+
+18 code windows are now checked (6 added: the first-hit checks, the "off the table" write at rest, 1787F5's
+"8 off the table" return, both timers). The takeover is off with `swap_8_and_9 = 1`.
+
+The log lines of 1.7.0 meant to settle what is left in one game:
+`rules: hit N` (players, indexes, flags, timers), `rules: balls at the hit/at the rest` (16 entries:
+group o/s/t/8/c, state T/D/X), `rules: fact:` (a ball into a pocket or off the bed, ms after the hit),
+`rules: shot N: the balls are about to stop` (the speed), `rules: rest:` (each change from the stop until
+the script ruled), `rules: rest: closed` (how, with the bits it had), `rules: LATE`, `rules: bih:`,
+`rules: nudge`, `rules: ai-bih`, and every failed compare-and-swap with the value found.
+
 ## Not known
 
-- Whether the 1.6.0 takeover holds in the game in every case (see the section above).
+- Whether the 1.7.0 takeover holds in the game in every case (see the two sections above); the speed
+  units of the snapshot's velocities (assumed m/s, as the script's 0.005 / 0.125 thresholds).
 - Whether the run state's `+0x90` points at the last pushed cell or just past it (the intercept accepts
   both); whether the ped argument tells the player's shots from the computer's.
 - Which `vise.gameui` notice kind the game draws at the bottom centre.

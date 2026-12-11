@@ -303,9 +303,11 @@ int main() {
         put(s.rec[0][10], 0, kEvBall, 1);
         TableState after = before;
         after.on[8] = false;
+        after.pocket[8] = 3;
         CHECK(rule(swap, before, after, s.facts()).win);
         after = before;
         after.on[9] = false;
+        after.pocket[9] = 3;
         Ruling r = rule(swap, before, after, s.facts());
         CHECK(!r.win && r.keepsTurn && r.pocketed[0] == 8);
     }
@@ -680,24 +682,35 @@ int main() {
         CHECK(g.view(v) == nullptr);
         CHECK(v.game == g.game && v.player[0] == g.you && v.player[1] == g.opp && v.shooterSide() == 0 && v.index[1] == 0xFF);
         CHECK(g.view(v, g.opp) == nullptr && v.shooterSide() == 0);  // the computer's hit finds the same game
-        take::Write w[8];
-        int n = take::planBase(v, w, 8);
-        CHECK(n == 8);  // bit 18, ball 8, six balls 10-15 (both groups already open)
+        take::Write w[take::kMaxBaseWrites];
+        int n = take::planBase(v, w, take::kMaxBaseWrites);
+        // bit 18, ball 8 state, ball 8 group, six balls 10-15 state (both groups already open)
+        CHECK(n == 9);
         for (int i = 0; i < n; i++) g.mem.apply(w[i]);
         CHECK(g.view(v) == nullptr);
         CHECK((v.flags & take::kGroupsOut) && (v.flags & ~take::kGroupsOut) == 0x28828800u);
         CHECK(v.ball[8].state == take::kDown && v.ball[9].state == take::kOnTable && v.ball[9].group == take::kStripes);
-        for (int i = 10; i < kBalls; i++) CHECK(v.ball[i].group == take::kOnThe8 && v.ball[i].state == take::kOnTable);
-        CHECK(take::planBase(v, w, 8) == 0);  // nothing more to write
+        // F2: the 8 is no longer "on the 8" (08E71C: hitting it first is legal for an open shooter)
+        CHECK(v.ball[8].group == take::kSolids);
+        // F1: 10-15 "off the table" (19B8E9 skips them at rest: no "X OFF TABLE" foul); their group is left alone
+        for (int i = 10; i < kBalls; i++) CHECK(v.ball[i].group == take::kStripes && v.ball[i].state == take::kSettled);
+        for (int i = 1; i <= 7; i++) CHECK(v.ball[i].group == take::kSolids && v.ball[i].state == take::kOnTable);
+        CHECK(v.ball[0].group == take::kCueGroup && v.ball[0].state == take::kOnTable);  // the cue ball is not touched
+        CHECK(take::planBase(v, w, take::kMaxBaseWrites) == 0);  // nothing more to write
         // the script gave out groups after all (the 1.5.1 game: you stripes, the opponent solids): put back to open
         g.mem.put<int32_t>(g.you + take::kPlayerGroup, take::kStripes);
         g.mem.put<int32_t>(g.opp + take::kPlayerGroup, take::kSolids);
-        CHECK(g.view(v) == nullptr && take::planBase(v, w, 8) == 2 && w[0].now == static_cast<uint32_t>(take::kOpen) && w[1].addr == g.opp + take::kPlayerGroup);
+        CHECK(g.view(v) == nullptr && take::planBase(v, w, take::kMaxBaseWrites) == 2 && w[0].now == static_cast<uint32_t>(take::kOpen) &&
+              w[1].addr == g.opp + take::kPlayerGroup);
         // an 8 the script already took as down is left as it is
         g.mem.put<int32_t>(g.entry(8) + take::kEntryState, take::kDown);
         g.mem.put<int32_t>(g.you + take::kPlayerGroup, take::kOpen);
         g.mem.put<int32_t>(g.opp + take::kPlayerGroup, take::kOpen);
-        CHECK(g.view(v) == nullptr && take::planBase(v, w, 8) == 0);
+        CHECK(g.view(v) == nullptr && take::planBase(v, w, take::kMaxBaseWrites) == 0);
+        // the room is respected
+        FakeGame g2;
+        take::View v2;
+        CHECK(g2.view(v2) == nullptr && take::planBase(v2, w, 3) == 3);
     }
     {   // every layout check stands down on its own
         struct Case {
@@ -826,6 +839,279 @@ int main() {
             a.on[9] = false;
             CHECK(rule(plain, b, a, s.facts()).win);
         }
+    }
+
+
+    // ---- 1.7.0 --------------------------------------------------------------------------------------------
+    {   // F1/F2: the base writes on a game as the script racks it, each from the script's own value
+        FakeGame g;
+        take::View v;
+        CHECK(g.view(v) == nullptr);
+        take::Write w[take::kMaxBaseWrites];
+        int n = take::planBase(v, w, take::kMaxBaseWrites);
+        int g8 = 0, off = 0;
+        for (int i = 0; i < n; i++) {
+            if (w[i].addr == g.entry(8) + take::kEntryGroup) {
+                g8++;
+                CHECK(w[i].was == static_cast<uint32_t>(take::kOnThe8) && w[i].now == static_cast<uint32_t>(take::kSolids) && w[i].width == 4);
+            }
+            for (int s2 = 10; s2 < kBalls; s2++)
+                if (w[i].addr == g.entry(s2) + take::kEntryState) {
+                    off++;
+                    CHECK(w[i].was == static_cast<uint32_t>(take::kOnTable) && w[i].now == static_cast<uint32_t>(take::kSettled));
+                }
+            for (int s2 = 0; s2 < 10; s2++)
+                if (s2 != 8) CHECK(w[i].addr != g.entry(s2) + take::kEntryState && w[i].addr != g.entry(s2) + take::kEntryGroup);
+        }
+        CHECK(g8 == 1 && off == 6);
+        // the 8's group is something else than the script's own "on the 8": not written
+        FakeGame h;
+        h.mem.put<int32_t>(h.entry(8) + take::kEntryGroup, take::kStripes);
+        CHECK(h.view(v) == nullptr);
+        n = take::planBase(v, w, take::kMaxBaseWrites);
+        for (int i = 0; i < n; i++) CHECK(w[i].addr != h.entry(8) + take::kEntryGroup);
+        // 10-15 the script already set off the table, or down: left alone
+        FakeGame k;
+        for (int s2 = 10; s2 < kBalls; s2++) k.mem.put<int32_t>(k.entry(s2) + take::kEntryState, s2 < 13 ? take::kSettled : take::kDown);
+        CHECK(k.view(v) == nullptr);
+        n = take::planBase(v, w, take::kMaxBaseWrites);
+        for (int i = 0; i < n; i++)
+            for (int s2 = 10; s2 < kBalls; s2++) CHECK(w[i].addr != k.entry(s2) + take::kEntryState);
+        // the new cells read with the view: the two timers
+        k.mem.put<uint32_t>(k.game + take::kGameWaitTimer, 0x5E01);
+        k.mem.put<uint32_t>(k.game + take::kGameTurnTimer, 0x6101);
+        CHECK(k.view(v) == nullptr && v.waitTimer == 0x5E01 && v.turnTimer == 0x6101);
+        CHECK(take::groupCode(take::kOnThe8) == '8' && take::stateCode(take::kSettled) == 'X' && std::string(take::stateName(take::kSettled)) == "off the table");
+    }
+    {   // F6: the re-spotted 9 "on the table" again, from down or off the table
+        FakeGame g;
+        g.mem.put<int32_t>(g.entry(9) + take::kEntryState, take::kDown);
+        take::View v;
+        CHECK(g.view(v) == nullptr);
+        take::Write w;
+        CHECK(take::planRespot(v, 9, w) && w.addr == g.entry(9) + take::kEntryState && w.was == static_cast<uint32_t>(take::kDown) &&
+              w.now == static_cast<uint32_t>(take::kOnTable));
+        g.mem.put<int32_t>(g.entry(9) + take::kEntryState, take::kSettled);
+        CHECK(g.view(v) == nullptr && take::planRespot(v, 9, w) && w.was == static_cast<uint32_t>(take::kSettled));
+        g.mem.put<int32_t>(g.entry(9) + take::kEntryState, take::kOnTable);
+        CHECK(g.view(v) == nullptr && !take::planRespot(v, 9, w));
+        CHECK(!take::planRespot(v, 0, w) && !take::planRespot(v, 16, w));
+    }
+    {   // F3: has the script ruled? (the shooter, the +0x200 timer, game over, the cap)
+        FakeGame g;
+        take::View v;
+        CHECK(g.view(v) == nullptr);
+        const uint64_t hitShooter = g.you;
+        CHECK(take::restConsumed(v, hitShooter, 0, 0) == take::kNotYet);
+        CHECK(take::restConsumed(v, hitShooter, 0, 1400) == take::kNotYet);
+        CHECK(take::restConsumed(v, hitShooter, 0, 1600) == take::kByCap);
+        g.mem.put<uint32_t>(g.game + take::kGameWaitTimer, 0x5E01);  // 19C518 waits for the messages: keep on
+        CHECK(g.view(v) == nullptr && take::restConsumed(v, hitShooter, 0, 1600) == take::kNotYet);
+        CHECK(take::restConsumed(v, hitShooter, 0, 8100) == take::kByCap);
+        g.mem.put<uint32_t>(g.game + take::kGameWaitTimer, 0);
+        g.mem.put<uint32_t>(g.game + take::kGameTurnTimer, 0x6101);  // 1787F5 registered its timer: ruled (kept the shooter)
+        CHECK(g.view(v) == nullptr && take::restConsumed(v, hitShooter, 0, 10) == take::kByTimer);
+        CHECK(take::restConsumed(v, hitShooter, 0x6101, 10) == take::kNotYet);  // the same timer as in motion: not a new ruling
+        g.mem.put<uint64_t>(g.game + take::kGameShooter, g.opp);  // the turn passed
+        CHECK(g.view(v) == nullptr && take::restConsumed(v, hitShooter, 0x6101, 10) == take::kByShooter);
+        g.mem.put<uint64_t>(g.game + take::kGameShooter, g.you);
+        g.mem.put<uint8_t>(g.game + take::kGameOver, 1);
+        CHECK(g.view(v) == nullptr && take::restConsumed(v, hitShooter, 0x6101, 10) == take::kByEnd);
+        // the final verdict re-asserted after the rest: the same bits as the ruling at rest
+        Ruling legal;
+        legal.valid = true;
+        legal.keepsTurn = true;
+        CHECK(take::verdictFlags(0x20828A00u | take::kFoul, legal) == (0x20828A00u | take::kLegalPot));  // the script's own bit 5 overruled
+        CHECK(std::string(take::consumedName(take::kByTimer)).find("timer") != std::string::npos);
+    }
+    {   // F4: a ball off the table without a pocket is jumped: a foul, not potted; a jumped 9 comes back
+        TableState b = nineBallTable();
+        {   // the 1 first, the 5 jumps off: foul (WPA), the 5 stays off, nothing "down"
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[1][30], 0, kEvCushion, 0);
+            TableState a = b;
+            a.on[5] = false;  // pocket -1, no pocket event
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.foul && r.jumpedBall && r.nJumped == 1 && r.jumped[0] == 5 && r.nPocketed == 0 && !r.keepsTurn && !r.win);
+            CHECK(r.nextLowest == 1);
+            CHECK(take::verdictFlags(0, r) == take::kFoul);
+            CHECK(!pottedIn(5, b, a, s.facts()) && jumpedOff(5, b, a, s.facts()) && wentDown(5, b, a, s.facts()));
+        }
+        {   // the 9 jumps on a legal-looking shot: NOT a win (1.6 called it one, then 19A689 + 19AB16 gave the game away)
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[1][30], 0, kEvCushion, 0);
+            TableState a = b;
+            a.on[9] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(!r.win && r.foul && r.nineJumped && !r.nineDown && r.respotNine && r.nextLowest == 1);
+            CHECK(!take::planEnd(r, false, 0, -1, 0, -1).write);
+        }
+        {   // the 9 in a pocket and another ball off the table: foul, the 9 comes back
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[9][40], 0, kEvPocket, -1);
+            TableState a = b;
+            a.on[9] = false;
+            a.on[4] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.nineDown && r.foul && r.jumpedBall && !r.win && r.respotNine);
+            take::EndWrite e = take::planEnd(r, true, 1, 0, 0, -1);  // the takeover had set the end: taken back
+            CHECK(e.write && e.over == 0);
+        }
+        {   // the cue ball off the table: a scratch
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            put(s.rec[1][30], 0, kEvCushion, 0);
+            TableState a = b;
+            a.on[0] = false;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(r.scratch && r.foul && !r.jumpedBall);
+        }
+        {   // a ball in a pocket by the game's pocket index alone, or by the event alone, is potted
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            TableState a = b;
+            a.on[3] = false;
+            a.pocket[3] = 5;
+            Ruling r = rule(plain, b, a, s.facts());
+            CHECK(!r.foul && r.keepsTurn && r.nPocketed == 1 && r.nJumped == 0);
+            Shot s2(60);
+            put(s2.rec[0][10], 0, kEvBall, 1);
+            put(s2.rec[3][30], 0, kEvPocket, -1);
+            a = b;
+            a.on[3] = false;
+            CHECK(rule(plain, b, a, s2.facts()).keepsTurn);
+        }
+        {   // while the balls move: off the bed near a pocket with no pocket yet is not taken as jumped
+            Shot s(60);
+            put(s.rec[0][10], 0, kEvBall, 1);
+            ShotFacts f = s.facts();
+            TableState a = b;
+            a.on[6] = false;
+            a.on[7] = false;
+            XY pos[kBalls] = {};
+            pos[6] = {0.70f, 0.02f};  // in the side pocket's mouth
+            pos[7] = {0.0f, 1.40f};   // past the foot... off the end rail, far from any pocket
+            TableState m = motionTable(a, pos, f);
+            CHECK(m.on[6] && !m.on[7]);
+            Ruling r = rule(plain, b, m, f);
+            CHECK(r.jumpedBall && r.nJumped == 1 && r.jumped[0] == 7);
+            CHECK(nearPocket(0.645f, -1.261f) && !nearPocket(0.0f, 0.0f));
+            // the parked balls 10-15 (at the side pockets) are no 9-ball balls: never a fact
+            TableState p = b;
+            CHECK(!rule(plain, p, p, f).jumpedBall);
+        }
+    }
+    {   // F7: while in motion, only the fouls the shot cannot undo; the others when the balls are about to stop
+        TableState b = nineBallTable();
+        Shot none(60);  // nothing hit yet
+        Ruling r = rule(plain, b, b, none.facts());
+        CHECK(r.noHit && r.provisionalFoul() && !r.finalFoul());
+        CHECK(!motionBits(r, false).foul && !motionBits(r, false).keep);
+        CHECK(take::motionFlags(take::kFoul | 0x08000000u, r, false) == 0x08000000u);  // bit 5 cleared while far from the rest
+        CHECK(motionBits(r, true).foul && take::motionFlags(0x08000000u, r, true) == (0x08000000u | take::kFoul));
+        Shot noRail(60);  // the 1 hit, no cushion yet
+        put(noRail.rec[0][10], 0, kEvBall, 1);
+        r = rule(plain, b, b, noRail.facts());
+        CHECK(r.noRail && !motionBits(r, false).foul && motionBits(r, true).foul);
+        Shot wrong(60);  // the 3 first: final at once
+        put(wrong.rec[0][10], 0, kEvBall, 3);
+        r = rule(plain, b, b, wrong.facts());
+        CHECK(r.finalFoul() && motionBits(r, false).foul);
+        Shot pot(60);  // the 1 first, the 2 in: keep at once
+        put(pot.rec[0][10], 0, kEvBall, 1);
+        put(pot.rec[2][30], 0, kEvPocket, -1);
+        TableState a = b;
+        a.on[2] = false;
+        r = rule(plain, b, a, pot.facts());
+        CHECK(!motionBits(r, false).foul && motionBits(r, false).keep && take::motionFlags(0, r, false) == take::kLegalPot);
+        Shot scratch(60);  // ... and then the cue ball goes in: final foul
+        put(scratch.rec[0][10], 0, kEvBall, 1);
+        put(scratch.rec[2][30], 0, kEvPocket, -1);
+        put(scratch.rec[0][50], 0, kEvPocket, -1);
+        a.on[0] = false;
+        r = rule(plain, b, a, scratch.facts());
+        CHECK(motionBits(r, false).foul && !motionBits(r, false).keep);
+        Ruling invalid;
+        CHECK(!motionBits(invalid, true).foul && take::motionFlags(take::kFoul, invalid, true) == 0);
+    }
+    {   // F8: the break: a ball in, or four object balls to a cushion
+        TableState b = nineBallTable();
+        auto breakShot = [&](int rails, bool pot) {
+            Shot s(80);
+            put(s.rec[0][5], 0, kEvBall, 1);
+            for (int i = 0; i < rails; i++) put(s.rec[2 + i][40], 0, kEvCushion, 0);
+            TableState a = b;
+            if (pot) {
+                put(s.rec[8][60], 0, kEvPocket, -1);
+                a.on[8] = false;
+            }
+            return rule(plain, b, a, s.facts(), true);
+        };
+        Ruling r = breakShot(4, false);
+        CHECK(r.isBreak && !r.badBreak && !r.foul && r.breakRails == 4);
+        r = breakShot(3, false);
+        CHECK(r.badBreak && r.foul && r.breakRails == 3 && r.provisionalFoul() && !r.finalFoul());
+        r = breakShot(0, true);
+        CHECK(!r.badBreak && !r.foul && r.keepsTurn);
+        // the same 3-rail shot is no break foul when it is not the break (a cushion after contact is enough)
+        Shot s(80);
+        put(s.rec[0][5], 0, kEvBall, 1);
+        for (int i = 0; i < 3; i++) put(s.rec[2 + i][40], 0, kEvCushion, 0);
+        CHECK(!rule(plain, b, b, s.facts()).foul);
+        // the cue ball's cushions do not count for the break
+        Shot c(80);
+        put(c.rec[0][5], 0, kEvBall, 1);
+        for (int k = 0; k < 6; k++) put(c.rec[0][20 + k], 0, kEvCushion, 0);
+        CHECK(rule(plain, b, b, c.facts(), true).badBreak);
+        // the 9 in on a legal break wins
+        Shot w(80);
+        put(w.rec[0][5], 0, kEvBall, 1);
+        put(w.rec[9][60], 0, kEvPocket, -1);
+        TableState a = b;
+        a.on[9] = false;
+        CHECK(rule(plain, b, a, w.facts(), true).win);
+    }
+    {   // F5: the cue ball on top of the 8 is moved to the nearest free place inside the cushions
+        XY others[3] = {{0.0f, 0.0f}, {0.2f, 0.2f}, {-0.3f, 0.9f}};
+        XY cue{0.01f, 0.0f};
+        CHECK(cueOverlap(others, 3, cue) == 0);
+        CHECK(cueOverlap(others, 3, XY{0.5f, -0.5f}) == -1);
+        XY to;
+        CHECK(freeCueSpot(others, 3, cue, to));
+        CHECK(cueOverlap(others, 3, to) == -1);
+        for (int i = 0; i < 3; i++) CHECK(std::hypot(others[i].x - to.x, others[i].y - to.y) >= kBallD + 0.0019f);
+        CHECK(std::hypot(to.x - cue.x, to.y - cue.y) < 0.1f);  // near where it was
+        CHECK(std::fabs(to.x) <= kCueMaxX && std::fabs(to.y) <= kCueMaxY);
+        // in a corner against the cushions it stays inside them
+        XY corner[1] = {{0.56f, 1.17f}};
+        CHECK(freeCueSpot(corner, 1, XY{0.565f, 1.18f}, to) && std::fabs(to.x) <= kCueMaxX && std::fabs(to.y) <= kCueMaxY);
+        CHECK(cueOverlap(corner, 1, to) == -1);
+    }
+    {   // the 1.7.0 code windows mean what the takeover relies on
+        std::vector<bc::Insn> in;
+        std::vector<uint32_t> at;
+        // 08E71C: ldr.i32 +0x10 (the first ball's group); push "on the 8"; jne past; push arg1 (shooter's group); push "on the 8"; jeq past
+        CHECK(walkSig(*sigNamed("first hit: a ball on the 8 first is a foul"), in, at) && in.size() == 6);
+        CHECK(in[0].h == 84 && in[0].d[0] == 0x10 && in[1].h == 46 && static_cast<int32_t>(in[1].u32()) == take::kOnThe8 && in[2].h == 169 &&
+              in[2].target(at[2]) == 0x08E7CE);
+        CHECK(in[3].h == 3 && in[4].h == 46 && static_cast<int32_t>(in[4].u32()) == take::kOnThe8 && in[5].h == 165 && in[5].target(at[5]) == 0x08E7CE);
+        CHECK(walkSig(*sigNamed("first hit: an open shooter is legal"), in, at) && in.size() == 3);
+        CHECK(in[0].h == 3 && in[1].h == 46 && static_cast<int32_t>(in[1].u32()) == take::kOpen && in[2].h == 169 && in[2].target(at[2]) == 0x08E7DE);
+        // 19C1D9: the entry's state (+0x14) = "off the table"
+        CHECK(walkSig(*sigNamed("rest: a ball outside the area is set off the table"), in, at) && in.size() == 5);
+        CHECK(in[3].h == 46 && static_cast<int32_t>(in[3].u32()) == take::kSettled && in[4].h == 115 && in[4].d[0] == 0x14);
+        // 1787F5: ball 8 (push 8) state (+0x14) == "off the table" and 8-ball: RETURN
+        CHECK(walkSig(*sigNamed("turn: nothing while the 8 is off the table"), in, at) && in.size() == 8);
+        CHECK(in[1].h == 408 && in[1].u16() == 0x218 && in[3].h == 41 && in[5].h == 84 && in[5].d[0] == 0x14 && in[6].h == 46 &&
+              static_cast<int32_t>(in[6].u32()) == take::kSettled && in[7].h == 169);
+        // 1787F5's end: the timer's handle stored at +0x200 (operand +8), then RETURN
+        CHECK(walkSig(*sigNamed("turn: the ruling's timer at +0x200"), in, at));
+        CHECK(in[in.size() - 2].h == 436 && in[in.size() - 2].u16() + 8 == take::kGameTurnTimer && in.back().h == 144);
+        CHECK(walkSig(*sigNamed("rest: the wait timer at +0x1E4"), in, at));
+        CHECK(in[1].h == 46 && in[1].u32() == 1000 && in[in.size() - 2].h == 436 && in[in.size() - 2].u16() + 8 == take::kGameWaitTimer);
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);

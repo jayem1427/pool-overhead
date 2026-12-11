@@ -177,20 +177,38 @@ struct Ruling {
     int lowest = 0;            // the ball that had to be hit first
     int firstRole = 0;         // the 9-ball number of the first ball hit, 0 none or not a 9-ball ball
     bool scratch = false, noHit = false, wrongBall = false, noRail = false;
+    bool jumpedBall = false;   // an object ball left the bed without going into a pocket (1.7.0)
+    bool isBreak = false, badBreak = false;  // the break: no ball down and fewer than 4 object balls to a cushion
+    int breakRails = 0;        // object balls (1..9) that touched a cushion on the break
     bool foul = false;
-    int pocketed[9] = {};      // the 9-ball numbers that went down, lowest first
+    int pocketed[9] = {};      // the 9-ball numbers that went into a pocket, lowest first
     int nPocketed = 0;
-    bool nineDown = false;
-    bool win = false;          // the 9 on a legal shot
-    bool respotNine = false;   // the 9 on a foul: back on the table
-    bool keepsTurn = false;    // legal and a ball went down
+    int jumped[9] = {};        // the 9-ball numbers that left the bed without a pocket (not "down": not potted)
+    int nJumped = 0;
+    bool nineDown = false;     // the 9 went into a pocket
+    bool nineJumped = false;   // the 9 left the bed without a pocket: a foul, the 9 comes back
+    bool win = false;          // the 9 in a pocket on a legal shot
+    bool respotNine = false;   // the 9 down on a foul, or jumped: back on the table
+    bool keepsTurn = false;    // legal and a ball went into a pocket
     int nextLowest = 0;        // the ball that is on for the next shot (after a respot); 0 none
+    // Fouls that cannot be undone by the rest of the shot (the cue ball down, the wrong ball first, a ball off the
+    // table) against those that are only known when the balls stop (nothing hit, no cushion, a bad break).
+    bool finalFoul() const { return scratch || wrongBall || jumpedBall; }
+    bool provisionalFoul() const { return noHit || noRail || badBreak; }
 };
 
+// A slot went into a pocket in this shot: the game's pocket index or a pocket event for it.
+inline bool pottedIn(int slot, const TableState& before, const TableState& after, const ShotFacts& f) {
+    return before.on[slot] && (after.pocket[slot] >= 0 || f.pocketEv[slot]);
+}
+// A slot left the bed in this shot without any pocket (driven off the table, "jumped").
+inline bool jumpedOff(int slot, const TableState& before, const TableState& after, const ShotFacts& f) {
+    return before.on[slot] && !after.on[slot] && !(after.pocket[slot] >= 0 || f.pocketEv[slot]);
+}
 // A slot went down in this shot: it was on the bed before, and now it is off it, or in a pocket,
 // or the game recorded a pocket for it (the game may have put the cue ball back already).
 inline bool wentDown(int slot, const TableState& before, const TableState& after, const ShotFacts& f) {
-    return before.on[slot] && (!after.on[slot] || after.pocket[slot] >= 0 || f.pocketEv[slot]);
+    return pottedIn(slot, before, after, f) || jumpedOff(slot, before, after, f);
 }
 
 inline int lowestOn(const Roles& roles, const TableState& t) {
@@ -200,25 +218,34 @@ inline int lowestOn(const Roles& roles, const TableState& t) {
 }
 
 // World Pool-Billiard Association 9-ball, one shot: the lowest ball must be the first one hit; after
-// that contact a ball must go down or any ball must touch a cushion; the cue ball must stay up.
-// Not covered: the push-out, the three-foul rule, balls driven off the table, the break's own
-// four-balls-to-a-cushion rule.
-inline Ruling rule(const Roles& roles, const TableState& before, const TableState& after, const ShotFacts& f) {
+// that contact a ball must go into a pocket or any ball must touch a cushion; the cue ball must stay up;
+// no object ball may leave the table (a jumped ball stays off, except the 9, which is spotted); on the break
+// (isBreak) a ball must go in or at least four object balls must touch a cushion.
+// Not covered: the push-out, the three-foul rule.
+inline Ruling rule(const Roles& roles, const TableState& before, const TableState& after, const ShotFacts& f, bool isBreak = false) {
     Ruling r;
     r.lowest = lowestOn(roles, before);
     if (r.lowest == 0) return r;
     r.valid = true;
-    for (int role = 1; role <= 9; role++)
-        if (wentDown(roles.slotOf(role), before, after, f)) r.pocketed[r.nPocketed++] = role;
-    r.nineDown = wentDown(roles.slotOf(9), before, after, f);
+    r.isBreak = isBreak;
+    for (int role = 1; role <= 9; role++) {
+        int slot = roles.slotOf(role);
+        if (pottedIn(slot, before, after, f)) r.pocketed[r.nPocketed++] = role;
+        else if (jumpedOff(slot, before, after, f)) r.jumped[r.nJumped++] = role;
+        if (before.on[slot] && f.cushions[slot] > 0) r.breakRails++;
+    }
+    r.nineDown = pottedIn(roles.slotOf(9), before, after, f);
+    r.nineJumped = jumpedOff(roles.slotOf(9), before, after, f);
+    r.jumpedBall = r.nJumped > 0;
     r.scratch = wentDown(0, before, after, f);
     r.noHit = f.firstHit < 0;
     r.firstRole = r.noHit ? 0 : roles.roleOf(f.firstHit);
     r.wrongBall = !r.noHit && r.firstRole != r.lowest;
     r.noRail = !r.noHit && r.nPocketed == 0 && !f.railAfter;
-    r.foul = r.scratch || r.noHit || r.wrongBall || r.noRail;
+    r.badBreak = isBreak && r.nPocketed == 0 && r.breakRails < 4;
+    r.foul = r.scratch || r.noHit || r.wrongBall || r.noRail || r.jumpedBall || r.badBreak;
     r.win = r.nineDown && !r.foul;
-    r.respotNine = r.nineDown && r.foul;
+    r.respotNine = (r.nineDown && r.foul) || r.nineJumped;
     r.keepsTurn = !r.foul && r.nPocketed > 0;
     TableState next = after;
     for (int role = 1; role <= 9; role++)
@@ -227,6 +254,39 @@ inline Ruling rule(const Roles& roles, const TableState& before, const TableStat
     if (r.win) next.on[roles.slotOf(9)] = false;
     r.nextLowest = r.win ? 0 : lowestOn(roles, next);
     return r;
+}
+
+// While the balls still move (1.7.0): a slot off the bed with no pocket yet may be a ball on its way into a
+// pocket (the side pockets' centres lie outside the bed's bounds). It is taken as jumped only if it is clear of
+// every pocket; when the balls stop the game's pocket index decides.
+inline bool nearPocket(float x, float y, float within = 0.15f) {
+    for (const XY& p : kPocket)
+        if ((x - p.x) * (x - p.x) + (y - p.y) * (y - p.y) < within * within) return true;
+    return false;
+}
+// The table as the motion verdict sees it: a ball off the bed with no pocket yet but near a pocket still counts as
+// on the bed (neither down nor jumped) until the game gives it a pocket or it is clear of the pockets.
+inline TableState motionTable(const TableState& after, const XY* pos, const ShotFacts& f) {
+    TableState t = after;
+    for (int i = 0; i < kBalls; i++)
+        if (!t.on[i] && t.pocket[i] < 0 && !f.pocketEv[i] && nearPocket(pos[i].x, pos[i].y)) t.on[i] = true;
+    return t;
+}
+
+// The turn bits for a shot still in motion (1.7.0). The pool script reads bits 5/6 while the balls slow down
+// (19B8E9: the next shooter is readied early; 19382B: after 3.5 s of the computer's shot bit 5 hands you the
+// ball early) and rules in the very frame they stop. So a foul that the rest of the shot can still undo (nothing
+// hit yet, no cushion yet, a break that is not yet legal) is written only once the balls are about to stop
+// (nearRest); a foul that cannot be undone is written at once.
+struct MotionBits {
+    bool foul = false, keep = false;
+};
+inline MotionBits motionBits(const Ruling& r, bool nearRest) {
+    MotionBits m;
+    if (!r.valid) return m;
+    m.foul = r.finalFoul() || (nearRest && r.provisionalFoul());
+    m.keep = !m.foul && r.nPocketed > 0;
+    return m;
 }
 
 // Where a ball goes back on the table: the foot spot, or if a ball is in the way, the nearest free
@@ -278,6 +338,45 @@ inline bool cueSpotFree(const XY* others, int n, const XY& spot) {
         if (dx * dx + dy * dy < clear * clear) return false;
     }
     return true;
+}
+
+// ---- the cue ball on top of a ball the game does not see (1.7.0) --------------------------------------
+// The takeover keeps the 8 "down" in the script's ball table all game, so the game's own ball-in-hand placement
+// (16BDA8) and its computer's placement do not avoid it. The plugin moves the cue ball off it.
+inline constexpr float kCueMaxX = 0.570f, kCueMaxY = 1.185f;  // inside the cushion lines (aim.hpp 0.578 / 1.193)
+
+// The first ball (index into others) the cue ball at `cue` overlaps, or -1.
+inline int cueOverlap(const XY* others, int n, const XY& cue) {
+    const float clear = kBallD * 0.98f;
+    for (int i = 0; i < n; i++) {
+        float dx = others[i].x - cue.x, dy = others[i].y - cue.y;
+        if (dx * dx + dy * dy < clear * clear) return i;
+    }
+    return -1;
+}
+
+// The nearest place to `cue` (rings of 5 mm, 32 directions, up to 0.6 m) that is inside the cushions and clear of
+// every other ball by a diameter and 2 mm. False if there is none.
+inline bool freeCueSpot(const XY* others, int n, const XY& cue, XY& out) {
+    const float clear = kBallD + 0.002f;
+    for (int ring = 1; ring <= 120; ring++) {
+        float r = 0.005f * ring;
+        for (int k = 0; k < 32; k++) {
+            float a = 2.0f * 3.14159265f * k / 32.0f;
+            XY p{cue.x + r * std::cos(a), cue.y + r * std::sin(a)};
+            if (std::fabs(p.x) > kCueMaxX || std::fabs(p.y) > kCueMaxY) continue;
+            bool ok = true;
+            for (int i = 0; i < n && ok; i++) {
+                float dx = others[i].x - p.x, dy = others[i].y - p.y;
+                if (dx * dx + dy * dy < clear * clear) ok = false;
+            }
+            if (ok) {
+                out = p;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ---- the opponent's shot (ai_nine) -------------------------------------------------------------------

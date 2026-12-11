@@ -5,7 +5,38 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.6.0).** The 1.5.1 trap dumped the pool program (`0x9EDAAB12`) and watched its state in an
+**Status (1.7.0).** 1.6.x never wrote its rules in a game (1.6.0 stood down on the computer's player index,
+fixed in 1.6.1). A review of the pool program against the 1.6 design found that its writes would not have
+been enough; 1.7.0 fixes each point, read from the bytecode (details and evidence in `docs\game-notes.md`,
+"1.7.0"):
+
+- **Balls 10-15 are "off the table" to the script.** They were parked off the bed but stayed "on the table"
+  in the script's ball table, so at every rest of the balls the script found them outside the table and
+  called a foul ("X OFF TABLE", ball in hand: seen after a legal break in both 9-ball traps). The takeover
+  now sets their state to the script's own "off the table" mark.
+- **Hitting the 8 first is legal.** The script's first-contact check calls a ball of group "on the 8" hit
+  first a foul for a shooter who is not on the 8; the 8's group is now "solids" (the shooter is open, so
+  any group is legal).
+- **The turn bits after the balls stop.** The script rules in the frame the balls stop, or up to seconds
+  later while its messages play; 1.6 wrote only while the shot was in motion. 1.7.0 writes the final 9-ball
+  ruling again every tick after the stop until the script has taken it (it sees the script's own ruling
+  timer and the shooter change), and logs what the script had when it ruled.
+- **Fouls that the rest of the shot can undo** (nothing hit yet, no cushion yet, a break not yet legal) are
+  written only when the balls are about to stop: the script hands you the ball early if bit 5 is set 3.5 s
+  into the computer's shot, and readies the next shooter while the balls slow down.
+- **A ball off the table** (no pocket) is a foul and stays off; the 9 off the table is spotted. 1.6 counted
+  a jumped 9 as potted (a win), which the script then handed to the other player.
+- **The break**: a ball in, or four object balls to a cushion, else a foul (ball in hand).
+- **The re-spotted 9** is "on the table" to the script again, so it is seen when the balls rest and when
+  the cue ball is placed. The 8 stays "down" to the script all game (else its drop ends the game by
+  8-ball rules); when the game puts the cue ball on top of it, the plugin moves the cue ball off.
+- **The log of one game is enough to finish**: `rules: hit`, `balls`, `fact`, `rest`, `bih`, `nudge`,
+  `LATE`, `ai-bih` lines (see `docs\game-notes.md`), every write and every failed compare-and-swap with
+  the value found. 18 code windows are checked byte for byte before any write.
+
+Built and tested offline (529 checks); not seen in the game yet.
+
+1.6.0: the 1.5.1 trap dumped the pool program (`0x9EDAAB12`) and watched its state in an
 8-ball and a 9-ball game; with its bytecode decoded, the script's rule variables are mapped (the map is in
 `docs\game-notes.md`). 1.6.0:
 
@@ -78,6 +109,8 @@ With `rules = 0`, turns, groups and the end of the game are the game's 8-ball on
   - the lowest ball on the table must be the first ball the cue ball hits;
   - after that hit, a ball must go down or some ball must touch a cushion;
   - the cue ball must not go down;
+  - no object ball may leave the table (it stays off; the 9 is spotted);
+  - on the break a ball must go in or four object balls must touch a cushion;
   - a foul is ball in hand for the other player;
   - a ball down on a legal shot keeps the table;
   - the 9 down on a legal shot (on the break or by a combination too) wins the rack;
@@ -118,7 +151,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
 3. Copy `scripts\nineball_hud.luau` into VISE's `scripts\` folder (beside `plugins\`; VISE loads the
    scripts there by itself). It shows the shot calls on screen; without it, use `hud_style = hint`.
-4. Start the game. `vise.log` shows `NineBall: 1.6.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
+4. Start the game. `vise.log` shows `NineBall: 1.7.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
    and `nineball_hud: NineBall's mailbox found at ...` once both are in.
 
 ## Settings (`NineBall.ini`)
@@ -140,7 +173,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball (above) |
 | `nineball` | `ai_intercept` | `1` | With `ai_nine`: replace the computer's shot inside the game's own call, before any ball moves (above); `0` = the 1.4 replay only |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
-| `rules` | `rules` | `1` | The rules takeover (1.6.0): in 9-ball games the pool script plays 9-ball (no groups, the 8 a normal ball, turns, fouls and the win by the 9-ball ruling); every write logged; `0` = the 1.5 behaviour |
+| `rules` | `rules` | `1` | The rules takeover (1.6.0, 1.7.0): in 9-ball games the pool script plays 9-ball (no groups, the 8 a normal ball, balls 10-15 off the table, turns, fouls and the win by the 9-ball ruling); every write logged; `0` = the 1.5 behaviour. Off with `swap_8_and_9 = 1` |
 | `research` | `research` | `0` | `1` = research mode (below): a few `probe` lines per shot |
 | `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
 | `research` | `probe_cells` | `0x4415F0,...` | Offsets into the script region whose words the probe lines show |
@@ -160,14 +193,13 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 
 ## Known limits
 
-With `rules = 1` (1.6.0) the points below about turns, groups, "STRIPE OFF TABLE" and the end are what
-the takeover addresses (not seen in the game yet). Its own limits: the turn bits are written every tick
-while the script has the shot in motion, so an event in the very frame the balls stop (a ball dropping
-as the last one comes to rest) can be missed; a ball driven off the table is not a 9-ball foul to the
-plugin (the script's own "off the table" foul bit is overwritten); the script's ball tracker may show the
-8 as down from the break (its entry is marked down so that the script does not end the game on it); the
-script's commentary may still name groups ("SOLID POCKETED"). The game's "illegal break" handling is the
-script's own. With `rules = 0`, the plugin controls where the balls stand, reads what happened, and (with
+With `rules = 1` (1.7.0) the points below about turns, groups, "STRIPE OFF TABLE" and the end are what
+the takeover addresses (not seen in the game yet). Its own limits: the 8 is "down" to the script all game,
+so the script does not wait for the 8 when it decides the balls have stopped: an 8 still rolling when
+everything else has stopped, which then drops, comes after the script's ruling of the turn if the script
+rules at once (a `rules: LATE` line says so, and a notice; the turn stays as the game gave it). The script's
+ball tracker may show the 8 as down from the break; its commentary may still name groups ("SOLID
+POCKETED"). A win needs the 9 to drop before the script sees the balls stop (the 9 always counts for that). With `rules = 0`, the plugin controls where the balls stand, reads what happened, and (with
 `ai_nine`) replays the computer's shot, and the game's pool script plays 8-ball underneath.
 What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`):
 
@@ -198,8 +230,7 @@ What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`)
   the right ball can still be a 9-ball foul (no cushion after the contact).
 - **Whose shot** is read from the game's "cue active" byte; if a turn of yours ever passes without it,
   that shot would be taken for the computer's (the log says which it took each shot to be).
-- **Not implemented:** the push-out, three consecutive fouls, the break's four-balls-to-a-cushion
-  rule, balls jumped off the table (counted as down).
+- **Not implemented:** the push-out, three consecutive fouls.
 - **The list borrows two text labels** (`INTERACT_DEFUSE`, `INTERACT_THREATEN`) while it is open;
   anything else that shows those labels in those seconds shows "8-Ball" / "9-Ball".
 - **Game build 1.0.2.1 only.** On any other build the plugin says so in `vise.log`, leaves the game

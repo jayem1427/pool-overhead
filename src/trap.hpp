@@ -343,17 +343,19 @@ void intercept(const RunInfo& ri, const NativeCtx& nc) {
 // At MISC::_HIT_POOL_CUE_BALL by the pool program in a 9-ball game (the tick says so through g_rulesNine), before
 // the shot moves a ball: the program's code is checked against nb::take::kSigs (once per code start), the game is
 // read from the hitting player (nb::take::readView checks its layout), and the base cells are written
-// (nb::take::planBase): both groups open, bit 18, ball 8 a normal ball, 10-15 not stripes. Each write is a
-// compare-and-swap from the value just read. The tick logs every record.
+// (nb::take::planBase): both groups open, bit 18, ball 8 down and not "on the 8", 10-15 off the table. Each write is
+// a compare-and-swap from the value just read. The tick logs every record.
 struct RulesRec {
     ULONGLONG ms;
     bool ok;               // the checks held (the writes below were tried)
     const char* why;       // why not
     char detail[160];
     uint64_t self, game, code;
+    nb::take::View v;      // the objects as read before the writes (1.7.0: logged at the hit)
     int nWrites;
-    nb::take::Write writes[8];
-    bool done[8];
+    nb::take::Write writes[nb::take::kMaxBaseWrites];
+    bool done[nb::take::kMaxBaseWrites];
+    uint32_t found[nb::take::kMaxBaseWrites];  // the value the cell held (a failed compare-and-swap: not `was`)
 };
 constexpr int kRulesRing = 16;
 bool g_rulesOn;                 // the ini: [rules] rules = 1
@@ -365,15 +367,24 @@ RulesRec g_rr[kRulesRing];
 volatile LONG g_rrHead;
 LONG g_rrRead;
 
-// One cell, compare-and-swap from `was` to `now`. False: it held another value, or it could not be written.
-bool rulesPut(uint64_t a, int width, uint32_t was, uint32_t now) {
+// One cell, compare-and-swap from `was` to `now`. False: it held another value (in *found), or it could not be
+// written (*found = 0xFFFFFFFF ... and the caller says so from the address check below).
+bool rulesPut(uint64_t a, int width, uint32_t was, uint32_t now, uint32_t* found = nullptr) {
+    uint32_t dummy;
+    if (!found) found = &dummy;
+    *found = 0xFFFFFFFFu;
     if (a < 0x10000 || a > 0x7FFFFFFFFFFFull) return false;
     __try {
-        if (width == 1)
-            return static_cast<uint8_t>(_InterlockedCompareExchange8(reinterpret_cast<volatile char*>(a), static_cast<char>(now),
-                                                                      static_cast<char>(was))) == static_cast<uint8_t>(was);
-        return static_cast<uint32_t>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(a), static_cast<LONG>(now),
-                                                                static_cast<LONG>(was))) == was;
+        if (width == 1) {
+            uint8_t old = static_cast<uint8_t>(_InterlockedCompareExchange8(reinterpret_cast<volatile char*>(a), static_cast<char>(now),
+                                                                             static_cast<char>(was)));
+            *found = old;
+            return old == static_cast<uint8_t>(was);
+        }
+        uint32_t old = static_cast<uint32_t>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(a), static_cast<LONG>(now),
+                                                                        static_cast<LONG>(was)));
+        *found = old;
+        return old == was;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -409,13 +420,14 @@ void rulesAtHit(const RunInfo& ri) {
             sprintf_s(r.detail, "signature '%s' at code+0x%X", nb::take::kSigs[bad].what, nb::take::kSigs[bad].off);
         }
     }
-    nb::take::View v;
+    nb::take::View& v = r.v;
     if (!r.why) r.why = nb::take::readView(g_vrdFn, ri.self, v, r.detail, sizeof(r.detail));
     r.game = v.game;
     r.ok = r.why == nullptr;
     if (r.ok) {
-        r.nWrites = nb::take::planBase(v, r.writes, 8);
-        for (int i = 0; i < r.nWrites; i++) r.done[i] = rulesPut(r.writes[i].addr, r.writes[i].width, r.writes[i].was, r.writes[i].now);
+        r.nWrites = nb::take::planBase(v, r.writes, nb::take::kMaxBaseWrites);
+        for (int i = 0; i < r.nWrites; i++)
+            r.done[i] = rulesPut(r.writes[i].addr, r.writes[i].width, r.writes[i].was, r.writes[i].now, &r.found[i]);
     }
     LONG idx = InterlockedIncrement(&g_rrHead) - 1;
     g_rr[idx & (kRulesRing - 1)] = r;

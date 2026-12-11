@@ -66,7 +66,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.6.1";
+constexpr char kVersion[] = "1.7.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -1655,12 +1655,22 @@ void describeShot(const nb::ShotFacts& f, const Snap& s, ULONGLONG now) {
     logBalls("after the shot", s);
 }
 
-// ---- the rules takeover (1.6.0, [rules] rules = 1; src\takeover.hpp) ---------------------------------------
+// ---- the rules takeover (1.6.0/1.7.0, [rules] rules = 1; src\takeover.hpp) ----------------------------------
 // In a 9-ball game the pool script is made to rule by 9-ball: the trap's hit breakpoint writes the base cells
-// (no groups, the 8 a normal ball) at every hit; this tick keeps them, writes the turn bits by the 9-ball ruling of
-// the shot so far while the script has the shot in motion, and on a legal 9 the winner and game over, exactly as
-// the script's own "legal 8" path does. Every write is a compare-and-swap from the value just read and is logged.
-// Any check that fails: the takeover stands down for the game (the script plays its own 8-ball rules again).
+// (no groups, the 8 a normal ball, 10-15 off the table) at every hit; this tick keeps them, writes the turn bits by
+// the 9-ball ruling of the shot so far while the script has the shot in motion, then the final ruling after the
+// balls stop until the script has taken it, and on a legal 9 the winner and game over, exactly as the script's own
+// "legal 8" path does. Every write is a compare-and-swap from the value just read and is logged; a failed one is
+// logged with the value found. Any check that fails: the takeover stands down for the game (the script plays its
+// own 8-ball rules again).
+//
+// The log lines that let one game settle what is left (1.7.0): "rules: hit N" (both players and their index, the
+// flags, then "balls:" the 16 ball entries as read), "rules: fact:" (every ball that goes into a pocket or off the
+// bed, with the time since the hit), "rules: rest:" (each change of the flags, shooter, game over, winner and the
+// script's two timers from the moment the script stops the shot until it has ruled), "rules: rest: closed" (how and
+// when the script took the ruling, with the bits it had), "rules: LATE" (the 9-ball ruling changed after the script
+// had ruled), "rules: bih:" (the cue ball placed by the game, with its distance to the 8 and the 9), "rules: nudge"
+// (the cue ball moved off a ball), "rules: ai-bih" (bit 5 set more than 3.5 s into the computer's shot).
 struct RulesState {
     bool off = false;          // stood down for this game
     bool seen = false;         // a hit with good checks: the objects are known
@@ -1673,6 +1683,35 @@ struct RulesState {
     bool expectEnd = false;    // the last ruling was a win: the script should end the game
     int writes = 0, failed = 0;
     int hits = 0;
+    // 1.7.0: the shot as the script sees it
+    bool armed = false;        // a shot is being followed (from its hit until the script has ruled it)
+    bool breakShot = false;    // the shot is the break
+    uint64_t shooterAtHit = 0;
+    uint32_t turnTimerMotion = 0;  // +0x200 while bit 27 was set
+    bool sawMotion = false;    // bit 27 seen set in this shot
+    ULONGLONG hitMs = 0, restAt = 0;
+    bool restOpen = false, restDone = false;
+    int consumed = 0;          // take::Consumed
+    uint32_t lastBits = 0;     // bits 5/6 as they stood at the last tick (after the takeover's write)
+    uint32_t bitsAtConsume = 0;
+    bool consumeSeen = false;  // the script ruled while the window was open (not before the first tick of it)
+    struct Seen {
+        uint32_t flags = 0, wait = 0, turn = 0;
+        uint64_t shooter = 0;
+        uint8_t over = 0;
+        int32_t winner = 0;
+        uint32_t want = 0;
+    } lastRest;
+    bool lastRestValid = false;
+    float lastSpeed = -1.0f;   // the largest ball speed (script's balls) at the last tick in motion
+    bool nearRestSeen = false;
+    unsigned factOff = 0, factPocket = 0;  // slots already reported
+    bool aiBihLogged = false, winMissLogged = false;
+    bool ball8GroupLogged = false;
+    // the cue ball guard
+    bool cueRefValid = false;  // a "bih:" line was written in this shot
+    int cueStill = 0, nudges = 0;
+    ULONGLONG lastNudge = 0, lastBih = 0;
 };
 RulesState g_rl;
 
@@ -1695,11 +1734,25 @@ void rulesStandDown(const char* why, const char* detail) {
 const char* sideName(int side) { return side == 0 ? "yours" : side == 1 ? "the opponent's" : "nobody's"; }
 
 bool rulesWrite(const nb::take::Write& w, const char* when) {
-    bool ok = trap::rulesPut(w.addr, w.width, w.was, w.now);
+    uint32_t found = 0;
+    bool ok = trap::rulesPut(w.addr, w.width, w.was, w.now, &found);
     (ok ? g_rl.writes : g_rl.failed)++;
-    logf("rules: %s: write %s: [0x%llX] %0*X -> %0*X: %s", when, w.what, static_cast<unsigned long long>(w.addr), w.width * 2, w.was,
-         w.width * 2, w.now, ok ? "done" : "NOT done (the cell changed or could not be written; tried again next tick)");
+    if (ok)
+        logf("rules: %s: write %s: [0x%llX] %0*X -> %0*X: done", when, w.what, static_cast<unsigned long long>(w.addr), w.width * 2, w.was,
+             w.width * 2, w.now);
+    else
+        logf("rules: %s: write %s: [0x%llX] %0*X -> %0*X: NOT done, the cell held %0*X (tried again next tick)", when, w.what,
+             static_cast<unsigned long long>(w.addr), w.width * 2, w.was, w.width * 2, w.now, w.width * 2, found);
     return ok;
+}
+
+// "balls: 0 c T | 1 s T | ..." (group o/s/t/8/c, state T on the table / D down / X off the table)
+void rulesLogBalls(const char* when, const nb::take::View& v) {
+    char line[400];
+    int n = 0;
+    for (int i = 0; i < nb::kBalls; i++)
+        n += sprintf_s(line + n, sizeof(line) - n, "%s%d %c%c", i ? " | " : "", i, nb::take::groupCode(v.ball[i].group), nb::take::stateCode(v.ball[i].state));
+    logf("rules: balls %s: %s", when, line);
 }
 
 // The records of the hit breakpoint (trap.hpp rulesAtHit).
@@ -1724,11 +1777,28 @@ void rulesDrainHits() {
         g_rl.self = r.self;
         g_rl.game = r.game;
         g_rl.code = r.code;
+        const nb::take::View& v = r.v;
+        logf("rules: hit %d: you 0x%llX index %u (group %s), the opponent 0x%llX index %u (group %s); shooter %s (from player 0x%llX); "
+             "flags 0x%08X, game over %u, winner %d, timers 0x%X/0x%X",
+             g_rl.hits, static_cast<unsigned long long>(v.player[0]), v.index[0], nb::take::groupName(v.group[0]),
+             static_cast<unsigned long long>(v.player[1]), v.index[1], nb::take::groupName(v.group[1]), sideName(v.shooterSide()),
+             static_cast<unsigned long long>(r.self), v.flags, v.over, v.winner, v.waitTimer, v.turnTimer);
+        rulesLogBalls("at the hit (before the writes)", v);
+        if (!g_rl.ball8GroupLogged && v.ball[8].group != nb::take::kOnThe8 && v.ball[8].group != nb::take::kSolids) {
+            g_rl.ball8GroupLogged = true;
+            logf("rules: ball 8's group is 0x%08X (%s), not 'on the 8': left as it is (hitting the 8 first may be a foul to the script; the "
+                 "rest-time ruling below clears it if 9-ball says legal)",
+                 static_cast<unsigned>(v.ball[8].group), nb::take::groupName(v.ball[8].group));
+        }
         for (int k = 0; k < r.nWrites; k++) {
             const nb::take::Write& w = r.writes[k];
             (r.done[k] ? g_rl.writes : g_rl.failed)++;
-            logf("rules: at the hit: write %s: [0x%llX] %0*X -> %0*X: %s", w.what, static_cast<unsigned long long>(w.addr), w.width * 2, w.was,
-                 w.width * 2, w.now, r.done[k] ? "done" : "NOT done (tried again from the tick)");
+            if (r.done[k])
+                logf("rules: at the hit: write %s: [0x%llX] %0*X -> %0*X: done", w.what, static_cast<unsigned long long>(w.addr), w.width * 2, w.was,
+                     w.width * 2, w.now);
+            else
+                logf("rules: at the hit: write %s: [0x%llX] %0*X -> %0*X: NOT done, the cell held %0*X (tried again from the tick)", w.what,
+                     static_cast<unsigned long long>(w.addr), w.width * 2, w.was, w.width * 2, w.now, w.width * 2, r.found[k]);
         }
     }
 }
@@ -1748,7 +1818,121 @@ bool rulesView(nb::take::View& v) {
     return true;
 }
 
-void rulesTick(const Snap& s, ShotEvent ev) {
+// The largest speed of the balls the script rests on (on the bed and "on the table" in its ball table), and
+// whether any of them moved more than 3 mm since the last reading.
+float scriptSpeed(const Snap& s, const nb::take::View& v, bool& movedMuch) {
+    float best = 0.0f;
+    movedMuch = false;
+    for (int i = 0; i < nb::kBalls; i++) {
+        if (!s.b[i].on || v.ball[i].state != nb::take::kOnTable) continue;
+        best = std::max(best, std::hypot(s.b[i].vx, s.b[i].vy));
+        if (g_prevValid && g_prev.b[i].on && std::hypot(s.b[i].x - g_prev.b[i].x, s.b[i].y - g_prev.b[i].y) > 0.003f) movedMuch = true;
+    }
+    return best;
+}
+
+nb::TableState motionTableOf(const Snap& s, const nb::ShotFacts& f) {
+    nb::XY pos[nb::kBalls];
+    for (int i = 0; i < nb::kBalls; i++) pos[i] = nb::XY{s.b[i].x, s.b[i].y};
+    return nb::motionTable(tableState(s), pos, f);
+}
+
+// "fact:" lines: each ball that leaves the bed in this shot, as a pocket or not (yet).
+void rulesFacts(const Snap& s, const nb::ShotFacts& f, ULONGLONG now) {
+    for (int i = 0; i < nb::kBalls; i++) {
+        if (!g_before.b[i].on || s.b[i].on) continue;
+        bool pocket = s.b[i].pocket >= 0 || f.pocketEv[i];
+        unsigned bit = 1u << i;
+        if (pocket ? (g_rl.factPocket & bit) : (g_rl.factOff & bit)) continue;
+        (pocket ? g_rl.factPocket : g_rl.factOff) |= bit;
+        logf("rules: fact: +%llu ms slot %d %s (pocket %d, event %d) at (%+.3f,%+.3f,%+.3f)%s", static_cast<unsigned long long>(now - g_rl.hitMs), i,
+             pocket ? "in a pocket" : "off the bed, no pocket", s.b[i].pocket, f.pocketEv[i], s.b[i].x, s.b[i].y, s.b[i].z,
+             pocket ? "" : nb::nearPocket(s.b[i].x, s.b[i].y) ? " (near a pocket: not taken as jumped while the balls move)" : " (jumped)");
+    }
+}
+
+void rulesRestLine(const nb::take::View& v, uint32_t want, ULONGLONG now, int consumed) {
+    RulesState::Seen cur;
+    cur.flags = v.flags;
+    cur.wait = v.waitTimer;
+    cur.turn = v.turnTimer;
+    cur.shooter = v.shooter;
+    cur.over = v.over;
+    cur.winner = v.winner;
+    cur.want = want;
+    const RulesState::Seen& l = g_rl.lastRest;
+    if (g_rl.lastRestValid && !consumed && l.flags == cur.flags && l.wait == cur.wait && l.turn == cur.turn && l.shooter == cur.shooter &&
+        l.over == cur.over && l.winner == cur.winner && l.want == cur.want)
+        return;
+    g_rl.lastRest = cur;
+    g_rl.lastRestValid = true;
+    logf("rules: rest: +%llu ms after the rest (+%llu ms after the hit): flags 0x%08X (5:%d 6:%d 9:%d 18:%d 27:%d), shooter %s, game over %u, "
+         "winner %d, wait timer 0x%X, turn timer 0x%X (0x%X in motion); 9-ball wants 0x%08X%s%s",
+         static_cast<unsigned long long>(now - g_rl.restAt), static_cast<unsigned long long>(now - g_rl.hitMs), v.flags,
+         (v.flags & nb::take::kFoul) != 0, (v.flags & nb::take::kLegalPot) != 0, (v.flags & nb::take::kBreakDone) != 0,
+         (v.flags & nb::take::kGroupsOut) != 0, (v.flags & nb::take::kInMotion) != 0,
+         v.shooter == g_rl.shooterAtHit ? "the same" : sideName(v.shooterSide()), v.over, v.winner, v.waitTimer, v.turnTimer,
+         g_rl.turnTimerMotion, want, consumed ? "; script ruled: " : "", consumed ? nb::take::consumedName(consumed) : "");
+}
+
+// The cue ball: "bih:" when the game puts it somewhere while the script has no shot in motion (a jump of more than
+// 2 cm between two readings); moved off a ball it overlaps (the 8, which the script keeps "down", or any other)
+// once everything has stood still for two readings.
+void rulesCueGuard(const Snap& s, const nb::take::View& v, ULONGLONG now) {
+    if (g_phase != kPlay9 || !g_prevValid) return;
+    const Ball& c = s.b[0];
+    const Ball& p = g_prev.b[0];
+    nb::XY cue{c.x, c.y};
+    const int eight = g_roles.slotOf(8), nine = g_roles.slotOf(9);
+    auto dist = [&](int slot) { return s.b[slot].on && c.on ? std::hypot(s.b[slot].x - c.x, s.b[slot].y - c.y) : -1.0f; };
+    bool jump = c.on != p.on || std::hypot(c.x - p.x, c.y - p.y) > 0.02f;
+    if (jump && (now - g_rl.lastBih >= 1000 || !g_rl.cueRefValid)) {
+        g_rl.lastBih = now;
+        g_rl.cueRefValid = true;
+        logf("rules: bih: the cue ball was put at (%+.3f,%+.3f) %s (was (%+.3f,%+.3f) %s); the 8 %s at (%+.3f,%+.3f) d8 %.3f, the 9 %s at "
+             "(%+.3f,%+.3f) d9 %.3f; flags 0x%08X, shooter %s",
+             c.x, c.y, c.on ? "on" : "off", p.x, p.y, p.on ? "on" : "off", nb::take::stateName(v.ball[eight].state), s.b[eight].x, s.b[eight].y,
+             dist(eight), nb::take::stateName(v.ball[nine].state), s.b[nine].x, s.b[nine].y, dist(nine), v.flags, sideName(v.shooterSide()));
+    }
+    bool still = c.on && p.on && !jump && std::hypot(c.x - p.x, c.y - p.y) < 0.0005f;
+    for (int i = 1; i < nb::kBalls && still; i++)
+        if (s.b[i].on != g_prev.b[i].on || (s.b[i].on && std::hypot(s.b[i].x - g_prev.b[i].x, s.b[i].y - g_prev.b[i].y) > 0.0005f)) still = false;
+    if (!still) {
+        g_rl.cueStill = 0;
+        return;
+    }
+    if (++g_rl.cueStill < 2) return;
+    nb::XY others[nb::kBalls];
+    int slotOf[nb::kBalls];
+    int m = 0;
+    for (int i = 1; i < nb::kBalls; i++)
+        if (s.b[i].on) {
+            slotOf[m] = i;
+            others[m++] = nb::XY{s.b[i].x, s.b[i].y};
+        }
+    int k = nb::cueOverlap(others, m, cue);
+    if (k < 0 || now - g_rl.lastNudge < 300) return;
+    g_rl.lastNudge = now;
+    int hitSlot = slotOf[k];
+    if (g_rl.nudges >= 12) {
+        if (g_rl.nudges++ == 12) logf("rules: nudge: the cue ball overlaps slot %d again; 12 nudges in this game: no more", hitSlot);
+        return;
+    }
+    nb::XY to;
+    g_rl.nudges++;
+    if (!nb::freeCueSpot(others, m, cue, to)) {
+        logf("rules: nudge: the cue ball (%+.3f,%+.3f) overlaps slot %d (%s) and no free place was found near it", cue.x, cue.y, hitSlot,
+             nb::take::stateName(v.ball[hitSlot].state));
+        return;
+    }
+    float wx, wy;
+    toWorld(s, to.x, to.y, wx, wy);
+    bool ok = nativeSetBall(g_sim.id, 0, wx, wy);
+    logf("rules: nudge: the cue ball (%+.3f,%+.3f) overlaps slot %d (%s, %.3f m apart): moved to (%+.3f,%+.3f): %s", cue.x, cue.y, hitSlot,
+         nb::take::stateName(v.ball[hitSlot].state), std::hypot(others[k].x - cue.x, others[k].y - cue.y), to.x, to.y, ok ? "call made" : "call FAILED");
+}
+
+void rulesTick(const Snap& s, ShotEvent ev, ULONGLONG now) {
     bool nineGame = g_rulesWanted && g_nine && !g_rl.off && (g_phase == kPre || g_phase == kPlay9);
     trap::g_rulesNine = nineGame ? 1 : 0;
     if (!g_rulesWanted) return;
@@ -1760,45 +1944,133 @@ void rulesTick(const Snap& s, ShotEvent ev) {
     }
     nb::take::View v;
     if (!rulesView(v)) return;
-    // the base: groups open, bit 18, ball 8 a normal ball, 10-15 not stripes
-    nb::take::Write w[8];
-    int n = nb::take::planBase(v, w, 8);
+    // the base: groups open, bit 18, ball 8 down and not "on the 8", 10-15 off the table
+    nb::take::Write w[nb::take::kMaxBaseWrites];
+    int n = nb::take::planBase(v, w, nb::take::kMaxBaseWrites);
     for (int i = 0; i < n; i++) rulesWrite(w[i], "keeping the base");
     if (n && !rulesView(v)) return;
     if (ev == kStarted) {
+        if (g_rl.armed && !g_rl.restDone)
+            logf("rules: shot %d: the next hit came before the script had ruled the last shot (window %s)", g_shots, g_rl.restOpen ? "open" : "not open");
         g_rl.shooterSide = v.shooterSide();
         g_rl.shooterIndex = v.index[g_rl.shooterSide];
         g_rl.winnerBefore = v.winner;
         g_rl.ourOver = false;
+        g_rl.armed = true;
+        g_rl.breakShot = g_shots == 1;
+        g_rl.shooterAtHit = v.shooter;
+        g_rl.turnTimerMotion = v.turnTimer;
+        g_rl.sawMotion = (v.flags & nb::take::kInMotion) != 0;
+        g_rl.hitMs = now;
+        g_rl.restAt = 0;
+        g_rl.restOpen = g_rl.restDone = false;
+        g_rl.consumed = 0;
+        g_rl.consumeSeen = false;
+        g_rl.lastBits = v.flags & (nb::take::kFoul | nb::take::kLegalPot);
+        g_rl.bitsAtConsume = 0;
+        g_rl.lastRestValid = false;
+        g_rl.lastSpeed = -1.0f;
+        g_rl.nearRestSeen = false;
+        g_rl.factOff = g_rl.factPocket = 0;
+        g_rl.aiBihLogged = g_rl.winMissLogged = false;
+        g_rl.cueRefValid = false;
         bool asRuled = g_rl.expectSide < 0 || g_rl.expectSide == g_rl.shooterSide;
-        logf("rules: shot %d is %s to the pool script (player index %d; the plugin's cue reading says %s)%s%s", g_shots,
+        logf("rules: shot %d%s is %s to the pool script (player index %u; the plugin's cue reading says %s)%s%s", g_shots, g_rl.breakShot ? " (the break)" : "",
              sideName(g_rl.shooterSide), g_rl.shooterIndex, g_byPlayer ? "yours" : "the opponent's",
              g_rl.expectSide < 0 ? "" : asRuled ? ": as the last ruling wanted" : ": NOT as the last ruling wanted, it wanted ",
              g_rl.expectSide < 0 || asRuled ? "" : sideName(g_rl.expectSide));
         g_rl.expectSide = -1;
     }
-    if (!g_inShot || !(v.flags & nb::take::kInMotion) || g_rl.shooterSide < 0) return;
-    // The shot is in motion as far as the script knows: the verdict of the shot so far.
+    bool motion = (v.flags & nb::take::kInMotion) != 0;
+    if (!motion && ev != kStarted) rulesCueGuard(s, v, now);
+    if (!g_rl.armed || g_rl.restDone || g_rl.shooterSide < 0) return;
+    if (motion && !g_rl.restOpen) {
+        g_rl.sawMotion = true;
+        g_rl.turnTimerMotion = v.turnTimer;
+    }
     nb::ShotFacts f;
     if (!readFacts(f, false)) return;
-    nb::Ruling r = nb::rule(g_roles, tableState(g_before), tableState(s), f);
+    rulesFacts(s, f, now);
+    if (motion && !g_rl.restOpen) {
+        // The shot is in motion as far as the script knows: the verdict of the shot so far.
+        nb::Ruling r = nb::rule(g_roles, tableState(g_before), motionTableOf(s, f), f, g_rl.breakShot);
+        bool movedMuch = false;
+        float speed = scriptSpeed(s, v, movedMuch);
+        bool nearRest = speed < 0.10f && !movedMuch && now - g_rl.hitMs > 300;
+        g_rl.lastSpeed = speed;
+        if (nearRest && !g_rl.nearRestSeen) {
+            g_rl.nearRestSeen = true;
+            logf("rules: shot %d: the balls are about to stop (+%llu ms, largest speed %.4f): fouls that wait for the rest are written now (%s)", g_shots,
+                 static_cast<unsigned long long>(now - g_rl.hitMs), speed, r.provisionalFoul() ? "there is one" : "none");
+        }
+        uint32_t want = nb::take::motionFlags(v.flags, r, nearRest);
+        if (want != v.flags) {
+            char when[120];
+            nb::MotionBits mb = nb::motionBits(r, nearRest);
+            sprintf_s(when, "shot %d so far (+%llu ms): %s", g_shots, static_cast<unsigned long long>(now - g_rl.hitMs),
+                      mb.foul ? "foul" : (mb.keep || r.win) ? "a ball down, legal so far" : "nothing to keep the table");
+            if (rulesWrite(nb::take::Write{v.game + nb::take::kGameFlags, 4, v.flags, want, "game flags: bit 5 foul / bit 6 keep the table"}, when))
+                v.flags = want;
+        }
+        g_rl.lastBits = v.flags & (nb::take::kFoul | nb::take::kLegalPot);
+        if (g_rl.shooterSide == 1 && !g_rl.aiBihLogged && now - g_rl.hitMs > 3500 && (v.flags & nb::take::kFoul)) {
+            g_rl.aiBihLogged = true;
+            logf("rules: ai-bih: bit 5 is set %llu ms into the computer's shot while the balls still move (19382B hands you the ball now); "
+                 "9-ball so far: %s%s%s%s",
+                 static_cast<unsigned long long>(now - g_rl.hitMs), r.scratch ? "scratch " : "", r.wrongBall ? "wrong ball " : "",
+                 r.jumpedBall ? "jumped ball " : "", r.provisionalFoul() ? "(a foul that waits for the rest, written near rest)" : "");
+        }
+        nb::take::EndWrite e = nb::take::planEnd(r, g_rl.ourOver, v.over, v.winner, g_rl.shooterIndex, g_rl.winnerBefore);
+        if (!e.write) return;
+        char when[96];
+        sprintf_s(when, "shot %d so far: %s", g_shots, e.over ? "the 9 is down on a legal shot" : "a foul after the 9 went down: the game goes on");
+        bool ok = rulesWrite(nb::take::Write{v.game + nb::take::kGameWinner, 4, static_cast<uint32_t>(v.winner), static_cast<uint32_t>(e.winner),
+                                             e.over ? "winner = the shooter's player index" : "winner back as it was"},
+                             when);
+        if (ok)
+            ok = rulesWrite(nb::take::Write{v.game + nb::take::kGameOver, 1, v.over, e.over, e.over ? "game over = 1" : "game over = 0"}, when);
+        if (ok) g_rl.ourOver = e.over == 1;
+        return;
+    }
+    if (motion) return;  // bit 27 set again after the rest (not expected): wait
+    if (!g_rl.sawMotion && now - g_rl.hitMs < 1500) return;  // the script has not taken up the shot yet
+    // After the rest: the final ruling, again each tick until the script has taken it (1.7.0).
+    if (!g_rl.restOpen) {
+        g_rl.restOpen = true;
+        g_rl.restAt = now;
+        logf("rules: shot %d: the script stopped the shot (bit 27 clear) +%llu ms after the hit; largest speed at the last reading in motion %.4f; "
+             "the plugin's own reading %s",
+             g_shots, static_cast<unsigned long long>(now - g_rl.hitMs), g_rl.lastSpeed, g_inShot ? "still waits for the balls (rest_ms)" : "is at rest");
+        rulesLogBalls("at the rest", v);
+    }
+    nb::TableState after = g_inShot ? motionTableOf(s, f) : tableState(s);
+    nb::Ruling r = nb::rule(g_roles, tableState(g_before), after, f, g_rl.breakShot);
     uint32_t want = nb::take::verdictFlags(v.flags, r);
+    int c = nb::take::restConsumed(v, g_rl.shooterAtHit, g_rl.turnTimerMotion, now - g_rl.restAt);
+    rulesRestLine(v, want, now, c);
+    if (c != nb::take::kNotYet) {
+        g_rl.restDone = true;
+        g_rl.consumed = c;
+        g_rl.consumeSeen = now > g_rl.restAt;
+        g_rl.bitsAtConsume = g_rl.lastBits;
+        logf("rules: rest: closed after %llu ms: %s; the bits the script had: foul %d, keep %d; 9-ball now: %s%s",
+             static_cast<unsigned long long>(now - g_rl.restAt), nb::take::consumedName(c), (g_rl.bitsAtConsume & nb::take::kFoul) != 0,
+             (g_rl.bitsAtConsume & nb::take::kLegalPot) != 0, nb::take::verdictName(r),
+             g_rl.consumeSeen ? "" : " (the script ruled before the first tick after the rest: the bits written while in motion counted)");
+        return;
+    }
+    if (r.valid && r.win && v.over != 1 && !g_rl.winMissLogged) {
+        g_rl.winMissLogged = true;
+        logf("rules: rest: the 9 is down on a legal shot but game over is not set at the rest: the script rules a normal turn (no write now: the "
+             "script ends a game only while the shot is in motion)");
+    }
     if (want != v.flags) {
         char when[96];
-        sprintf_s(when, "shot %d so far: %s", g_shots, nb::take::verdictName(r));
-        if (rulesWrite(nb::take::Write{v.game + nb::take::kGameFlags, 4, v.flags, want, "game flags: bit 5 foul / bit 6 keep the table"}, when))
+        sprintf_s(when, "shot %d after the rest (+%llu ms): %s", g_shots, static_cast<unsigned long long>(now - g_rl.restAt), nb::take::verdictName(r));
+        if (rulesWrite(nb::take::Write{v.game + nb::take::kGameFlags, 4, v.flags, want, "game flags: bit 5 foul / bit 6 keep the table (final)"}, when))
             v.flags = want;
     }
-    nb::take::EndWrite e = nb::take::planEnd(r, g_rl.ourOver, v.over, v.winner, g_rl.shooterIndex, g_rl.winnerBefore);
-    if (!e.write) return;
-    char when[96];
-    sprintf_s(when, "shot %d so far: %s", g_shots, e.over ? "the 9 is down on a legal shot" : "a foul after the 9 went down: the game goes on");
-    bool ok = rulesWrite(nb::take::Write{v.game + nb::take::kGameWinner, 4, static_cast<uint32_t>(v.winner), static_cast<uint32_t>(e.winner),
-                                         e.over ? "winner = the shooter's player index" : "winner back as it was"},
-                         when);
-    if (ok)
-        ok = rulesWrite(nb::take::Write{v.game + nb::take::kGameOver, 1, v.over, e.over, e.over ? "game over = 1" : "game over = 0"}, when);
-    if (ok) g_rl.ourOver = e.over == 1;
+    g_rl.lastBits = v.flags & (nb::take::kFoul | nb::take::kLegalPot);
 }
 
 // The plugin's ruling of a shot that ended (after rest_ms): what the script should do next.
@@ -1808,19 +2080,43 @@ void rulesShotEnded(const nb::Ruling& r) {
     if (!rulesView(v)) return;
     g_rl.expectEnd = r.win;
     g_rl.expectSide = r.win ? -1 : (r.foul || !r.keepsTurn) ? 1 - g_rl.shooterSide : g_rl.shooterSide;
+    uint32_t want = nb::take::verdictFlags(0, r) & (nb::take::kFoul | nb::take::kLegalPot);
+    bool late = g_rl.restDone && (g_rl.consumed == nb::take::kByShooter || g_rl.consumed == nb::take::kByTimer) && !r.win &&
+                want != g_rl.bitsAtConsume;
     logf("rules: shot %d over: ruled %s; the pool script now has: flags 0x%08X (foul %d, keep %d, groups out %d), game over %d, winner %d, "
-         "shooter %s, groups %s/%s, ball 8 %s; %d write(s) in this game so far%s",
+         "shooter %s, groups %s/%s, ball 8 %s, ball 9 %s; the script took the ruling: %s; %d write(s) in this game so far%s",
          g_shots, nb::take::verdictName(r), v.flags, (v.flags & nb::take::kFoul) != 0, (v.flags & nb::take::kLegalPot) != 0,
          (v.flags & nb::take::kGroupsOut) != 0, v.over, v.winner, sideName(v.shooterSide()), nb::take::groupName(v.group[0]),
-         nb::take::groupName(v.group[1]), nb::take::stateName(v.ball[8].state), g_rl.writes,
+         nb::take::groupName(v.group[1]), nb::take::stateName(v.ball[8].state), nb::take::stateName(v.ball[9].state),
+         g_rl.restDone ? nb::take::consumedName(g_rl.consumed) : "NOT YET (window still open)", g_rl.writes,
          r.win ? (v.over == 1 ? "; the game should end now with that winner (look for STAT_POOL_GAME_ENDED)"
                               : "; game over is NOT set: the takeover missed the end")
                : "");
+    if (late) {
+        logf("rules: LATE: the 9-ball ruling of shot %d changed after the pool script had ruled it: the script had foul %d / keep %d, 9-ball says "
+             "foul %d / keep %d (%s); the turn stays as the script gave it",
+             g_shots, (g_rl.bitsAtConsume & nb::take::kFoul) != 0, (g_rl.bitsAtConsume & nb::take::kLegalPot) != 0, (want & nb::take::kFoul) != 0,
+             (want & nb::take::kLegalPot) != 0, nb::take::verdictName(r));
+        hint("9-BALL", "A ball dropped after the game had already passed the turn: the turn stays as the game gave it.", 4.0f);
+    }
+}
+
+// The 9 put back on the table by the plugin: its entry "on the table" again (1.7.0).
+void rulesRespot(int slot) {
+    if (!rulesActive()) return;
+    nb::take::View v;
+    if (!rulesView(v)) return;
+    nb::take::Write w;
+    if (!nb::take::planRespot(v, slot, w)) {
+        logf("rules: respot: slot %d is already 'on the table' in the script's ball table", slot);
+        return;
+    }
+    rulesWrite(w, "the 9 re-spotted");
 }
 
 
 void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
-    nb::Ruling r = nb::rule(g_roles, tableState(g_before), tableState(s), f);
+    nb::Ruling r = nb::rule(g_roles, tableState(g_before), tableState(s), f, g_shots == 1);
     rulesShotEnded(r);
     if (!r.valid) {
         logf("ruling: no 9-ball ball was on the table before shot %d: nothing to rule", g_shots);
@@ -1839,10 +2135,18 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
         else n += sprintf_s(why + n, sizeof(why) - n, "hit a ball that is not in the game, ");
     }
     if (r.noRail) n += sprintf_s(why + n, sizeof(why) - n, "no cushion after the hit, ");
+    if (r.jumpedBall) n += sprintf_s(why + n, sizeof(why) - n, "a ball off the table, ");
+    if (r.badBreak) n += sprintf_s(why + n, sizeof(why) - n, "bad break (%d balls to a cushion), ", r.breakRails);
     if (n >= 2) why[n - 2] = '\0';
-    logf("ruling %d (shot %d, %s): %s | on: %d | first hit: %d | down: %s | scratch %d, no hit %d, wrong ball %d, no cushion %d | 9 down %d | next on: %d",
-         g_ruled, g_shots, g_byPlayer ? "yours" : "the opponent's", r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL, keeps the table" : "LEGAL, turn passes", r.lowest,
-         r.firstRole, r.nPocketed ? down : "none", r.scratch, r.noHit, r.wrongBall, r.noRail, r.nineDown, r.nextLowest);
+    char off[64] = "";
+    n = 0;
+    for (int i = 0; i < r.nJumped; i++) n += sprintf_s(off + n, sizeof(off) - n, "%s%d", i ? ", " : "", r.jumped[i]);
+    logf("ruling %d (shot %d%s, %s): %s | on: %d | first hit: %d | down: %s | off the table: %s | scratch %d, no hit %d, wrong ball %d, no cushion %d, "
+         "jumped %d, bad break %d (%d to a cushion) | 9 down %d, 9 off %d | next on: %d",
+         g_ruled, g_shots, r.isBreak ? ", the break" : "", g_byPlayer ? "yours" : "the opponent's",
+         r.win ? "WIN" : r.foul ? "FOUL" : r.keepsTurn ? "LEGAL, keeps the table" : "LEGAL, turn passes", r.lowest, r.firstRole,
+         r.nPocketed ? down : "none", r.nJumped ? off : "none", r.scratch, r.noHit, r.wrongBall, r.noRail, r.jumpedBall, r.badBreak, r.breakRails,
+         r.nineDown, r.nineJumped, r.nextLowest);
 
     g_keep = CueKeep{};
     if (g_enforce && !g_keepOff && nb::keepCueAfter(r, s.b[0].on)) {
@@ -1879,6 +2183,7 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
             toWorld(s, spot.x, spot.y, wx, wy);
             bool ok = nativeSetBall(g_sim.id, nine, wx, wy);
             logf("respot: the 9 (slot %d) back at table (%+.4f,%+.4f): %s", nine, spot.x, spot.y, ok ? "call made" : "call FAILED");
+            if (ok) rulesRespot(nine);  // 1.7.0: the script sees it again (placing the cue ball, resting the balls)
         } else {
             logf("respot: no free place on the long string for the 9: it stays down");
         }
@@ -2363,7 +2668,7 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
     g_readFails = 0;
     ShotEvent ev = trackShot(s, now);
     if (!g_leftRack && !isDefaultRack(s)) g_leftRack = true;
-    rulesTick(s, ev);
+    rulesTick(s, ev, now);
     switch (g_phase) {
         case kPre:
             if (ev == kEnded) shotEnded(s, now);  // a hit that moved nothing
@@ -2524,9 +2829,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
          g_hudStyle == kHudLuau ? ", kind " : "", g_hudStyle == kHudLuau ? g_hudKind.c_str() : "", g_hudSeconds, g_enforce,
          g_aiNine, g_aiNine && g_aiIntercept, g_rulesWanted, g_researchWanted,
          g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "", g_trapWanted ? ", trap 1 (hardware breakpoints on 4 pool natives)" : "");
+    if (g_rulesWanted && g_swap89) {
+        g_rulesWanted = false;
+        trap::g_rulesOn = false;
+        logf("rules = 1 but swap_8_and_9 = 1: the rules takeover is built for the black 8 as the 8; off (set swap_8_and_9 = 0 to use it)");
+    }
     if (g_rulesWanted)
-        logf("rules = 1: in 9-ball games the pool script is made to play 9-ball (no groups, the 8 a normal ball, turns and fouls by the "
-             "9-ball ruling, the game won on the 9); every write is logged as a rules: line; 8-ball games are left alone");
+        logf("rules = 1: in 9-ball games the pool script is made to play 9-ball (no groups, the 8 a normal ball, balls 10-15 off the table, "
+             "turns and fouls by the 9-ball ruling while the balls move and after they stop, the game won on the 9); every write is logged as a "
+             "rules: line; 8-ball games are left alone");
     if (g_hud && g_hudStyle == kHudLuau) mailboxOpen();  // early, so the companion script finds it before the first call
     return VISE_OK;
 }
