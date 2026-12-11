@@ -2455,7 +2455,7 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
     if (late9)
         sprintf_s(body, "The 9 dropped after the game had ruled the shot: it is re-spotted, the turn stays as the game gave it. On: %d.", r.nextLowest);
     else if (r.foul)
-        sprintf_s(body, "%s: foul, %s. %s has ball in hand.%s On: %d.", who, why, g_byPlayer ? "Opponent" : "You",
+        sprintf_s(body, "%s: foul, %s. %s ball in hand.%s On: %d.", who, why, g_byPlayer ? "Opponent has" : "You have",
                   r.respotNine ? " 9 re-spotted." : "", r.nextLowest);
     else if (r.keepsTurn) sprintf_s(body, "%s: legal, %s down, shoots again. On: %d.", who, down, r.nextLowest);
     else sprintf_s(body, "%s: legal, nothing down, turn passes. On: %d.", who, r.nextLowest);
