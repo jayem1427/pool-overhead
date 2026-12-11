@@ -611,8 +611,9 @@ inline ShotChoice bestKick(const XY* balls, const bool* on, int target, int cush
     return best;
 }
 
-// The opponent's shot at slot `target` (the lowest ball), cue ball at balls[0].
-inline ShotChoice chooseShot(const XY* balls, const bool* on, int target) {
+// The opponent's shot at slot `target` (the lowest ball), cue ball at balls[0]. allowPot = false (1.8.0, src\skill.hpp:
+// a weaker player turning down a hard pot) skips step 1 and plays the hit that steps 2 to 6 choose.
+inline ShotChoice chooseShot(const XY* balls, const bool* on, int target, bool allowPot = true) {
     ShotChoice none;
     if (target <= 0 || target >= kBalls || !on[0] || !on[target]) return none;
     const XY c = balls[0], t = balls[target];
@@ -622,7 +623,7 @@ inline ShotChoice chooseShot(const XY* balls, const bool* on, int target) {
     // 1. pot: every pocket with clear paths and a cut under 70 degrees, scored as in planShot (shorter, straighter),
     //    at the lowest power that pots it with speed to spare and leaves the cue ball up at that power and 10% either side
     int rejected = 0;
-    {
+    if (allowPot) {
         ShotChoice bestPot;
         float bestScore = 1e9f;
         for (int k = 0; k < 6; k++) {

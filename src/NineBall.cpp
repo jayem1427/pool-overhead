@@ -52,6 +52,7 @@
 
 #include "rules.hpp"
 #include "aim.hpp"
+#include "skill.hpp"
 #include "bytecode.hpp"
 #include "intercept.hpp"
 #include "takeover.hpp"
@@ -66,7 +67,7 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.7.1";
+constexpr char kVersion[] = "1.8.0";
 
 HMODULE g_module;
 vise::Host g_host(nullptr);
@@ -107,6 +108,10 @@ bool g_aiIntercept = true;  // ... from inside the game's own call, before any b
 bool g_rulesWanted = true;  // [rules] rules = 1: the pool script plays 9-ball rules in 9-ball games (src\takeover.hpp)
 float g_hudSeconds = 3.5f;
 bool g_enforce = true;  // put the cue ball back where it stopped after a legal shot (see enforceCue)
+int g_difficulty = nb::kSkillDefault;  // [ai] difficulty 0..100: the computer's skill (src\skill.hpp); 100 = the 1.7.1 planner
+uint64_t g_skillSeed;                  // [ai] seed, 0 = from the clock at load (logged)
+bool g_marker = true;                  // [nineball] ball_marker: a pulsing light over the ball on, on your turn
+int g_markerMs = 3000;                 // [nineball] marker_seconds
 
 std::wstring pluginDir() {
     wchar_t p[MAX_PATH];
@@ -192,6 +197,14 @@ void loadSettings() {
     g_aiIntercept = iniInt(ini, L"nineball", L"ai_intercept", 1) != 0;
     g_rulesWanted = iniInt(ini, L"rules", L"rules", 1) != 0;
     g_restMs = std::clamp(iniInt(ini, L"nineball", L"rest_ms", 800), 300, 5000);
+    g_difficulty = nb::clampDifficulty(iniInt(ini, L"ai", L"difficulty", nb::kSkillDefault));
+    {
+        std::wstring seed = iniStr(ini, L"ai", L"seed", L"0");
+        g_skillSeed = wcstoull(seed.c_str(), nullptr, 0);
+        if (g_skillSeed == 0) g_skillSeed = GetTickCount64() * 0x9E3779B97F4A7C15ull ^ GetCurrentProcessId();
+    }
+    g_marker = iniInt(ini, L"nineball", L"ball_marker", 1) != 0;
+    g_markerMs = static_cast<int>(std::clamp(iniFloat(ini, L"nineball", L"marker_seconds", 3.0f), 1.0f, 10.0f) * 1000.0f);
     g_log8 = iniInt(ini, L"debug", L"log_8ball_shots", 1) != 0;
     g_logThreads = iniInt(ini, L"debug", L"log_script_threads", 1) != 0;
     g_verbose = iniInt(ini, L"debug", L"verbose", 1) != 0;
@@ -934,8 +947,10 @@ void hudTick(ULONGLONG now) {
 // own, at the first of a few fixed addresses that is free, and the companion script
 // scripts\nineball_hud.luau (in this repository) reads it each tick with vise.memory.read (a checked
 // read) and shows each new call with vise.gameui.notice. Nothing of the game's is written.
-// Layout (256 bytes): "NINEBALL", u32 version 1, u32 seq, f32 seconds, u32 process id, char kind[16],
-// char title[32], char text[180], u32 seq again. seq is odd while the plugin writes.
+// Layout (version 2, 1.8.0; 512 bytes): "NINEBALL", u32 version 2, u32 seq, f32 seconds, u32 process id,
+// char kind[16], char title[32], char text[180], u32 seq again (seq is odd while the plugin writes); then the
+// settings the script shows in vise-menu: u32 stSeq, i32 difficulty, u32 flags (bit 0 ball marker, bit 1 shot calls
+// on screen), u32 the script's settings number the plugin applied last, u32 stSeq again (odd while written).
 constexpr uintptr_t kMailboxAt[] = {0x4E4E42000000ull, 0x5E4E42000000ull, 0x6E4E42000000ull, 0x3E4E42000000ull};
 struct Mailbox {
     char magic[8];
@@ -947,14 +962,39 @@ struct Mailbox {
     char title[32];
     char text[180];
     volatile uint32_t seqTail;
+    volatile uint32_t stSeq;
+    int32_t difficulty;
+    uint32_t flags;
+    uint32_t applied;
+    volatile uint32_t stSeqTail;
+    char spare[236];
 };
-static_assert(sizeof(Mailbox) == 256, "the companion script reads 256 bytes");
+static_assert(sizeof(Mailbox) == 512, "the companion script reads 512 bytes");
 static_assert(offsetof(Mailbox, seq) == 12 && offsetof(Mailbox, seconds) == 16 && offsetof(Mailbox, pid) == 20 && offsetof(Mailbox, kind) == 24 &&
-                  offsetof(Mailbox, title) == 40 && offsetof(Mailbox, text) == 72 && offsetof(Mailbox, seqTail) == 252,
+                  offsetof(Mailbox, title) == 40 && offsetof(Mailbox, text) == 72 && offsetof(Mailbox, seqTail) == 252 &&
+                  offsetof(Mailbox, stSeq) == 256 && offsetof(Mailbox, difficulty) == 260 && offsetof(Mailbox, flags) == 264 &&
+                  offsetof(Mailbox, applied) == 268 && offsetof(Mailbox, stSeqTail) == 272,
               "the offsets scripts\\nineball_hud.luau reads");
 Mailbox* g_box;
 bool g_boxTried;
 std::string g_hudKind = "tip";
+uint32_t g_menuApplied;  // the script's settings number last applied (settingsTick)
+
+// The settings block: what the script's vise-menu page shows.
+void mailboxState() {
+    if (!g_box) return;
+    uint32_t s = g_box->stSeq;
+    if (s & 1) s++;
+    g_box->stSeq = s + 1;
+    MemoryBarrier();
+    g_box->difficulty = g_difficulty;
+    g_box->flags = (g_marker ? 1u : 0u) | (g_hud ? 2u : 0u);
+    g_box->applied = g_menuApplied;
+    MemoryBarrier();
+    g_box->stSeqTail = s + 2;
+    MemoryBarrier();
+    g_box->stSeq = s + 2;
+}
 
 bool mailboxOpen() {
     if (g_box) return true;
@@ -969,10 +1009,13 @@ bool mailboxOpen() {
         }
         g_box = static_cast<Mailbox*>(p);
         memcpy(g_box->magic, "NINEBALL", 8);
-        g_box->version = 1;
+        g_box->version = 2;
         g_box->pid = GetCurrentProcessId();
         g_box->seq = g_box->seqTail = 0;
-        logf("hud luau: mailbox at 0x%llX; scripts\\nineball_hud.luau shows the calls as game notices (kind %s)",
+        g_box->stSeq = g_box->stSeqTail = 0;
+        mailboxState();
+        logf("hud luau: mailbox at 0x%llX (version 2); scripts\\nineball_hud.luau shows the calls as game notices (kind %s) and the "
+             "NineBall page in vise-menu (Extensions)",
              static_cast<unsigned long long>(at), g_hudKind.c_str());
         return true;
     }
@@ -1005,11 +1048,115 @@ bool mailboxPost(const char* title, const char* text, float seconds) {
     return true;
 }
 
+// ---- settings changed in vise-menu (1.8.0) -----------------------------------------------------------------
+// The companion script keeps a NineBall page in vise-menu's Extensions (vise.menu, VISE's menu_bridge): the
+// opponent's difficulty (easier / harder in steps of 5: vise-menu's script items are buttons and switches, it has
+// no slider for scripts), the ball marker and the shot calls. A script cannot write files other than its own
+// storage (vise.storage: <scripts>\.data\nineball_hud.json), so it stores {seq, difficulty, marker, calls} there
+// and the plugin reads that file when it changes, applies the values at once, writes them to NineBall.ini and tells
+// the script through the mailbox. The number the file has when the plugin loads is old news (NineBall.ini wins).
+std::wstring g_menuFile;
+FILETIME g_menuStamp;
+ULONGLONG g_menuNext;
+bool g_menuBaseline;
+
+// The number after "key": in a flat JSON text, or false.
+bool jsonNumber(const std::string& j, const char* key, double& out) {
+    std::string k = std::string("\"") + key + "\"";
+    size_t at = j.find(k);
+    if (at == std::string::npos) return false;
+    at = j.find(':', at + k.size());
+    if (at == std::string::npos) return false;
+    const char* p = j.c_str() + at + 1;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "true", 4) == 0) { out = 1; return true; }
+    if (strncmp(p, "false", 5) == 0) { out = 0; return true; }
+    char* end = nullptr;
+    double v = strtod(p, &end);
+    if (end == p || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool readSmallFile(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    static char buf[65536];
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return false;
+    out.assign(buf, got);
+    return true;
+}
+
+void iniWrite(const wchar_t* sec, const wchar_t* key, int value) {
+    wchar_t v[16];
+    swprintf_s(v, L"%d", value);
+    if (!WritePrivateProfileStringW(sec, key, v, (pluginDir() + L"NineBall.ini").c_str()))
+        logf("settings: NineBall.ini could not be written (%lu): the change holds for this session only", GetLastError());
+}
+
+void settingsTick(ULONGLONG now) {
+    if (now < g_menuNext) return;
+    g_menuNext = now + 1000;
+    if (g_menuFile.empty()) {
+        // vise.storage keeps the script's values in <scripts_dir>\.data\nineball_hud.json; scripts_dir is vise.ini's
+        // (relative to VISE's folder, the one above plugins\), "scripts" by default
+        std::wstring root = pluginDir() + L"..\\";
+        std::wstring dir = iniStr(root + L"vise.ini", L"vise", L"scripts_dir", L"scripts");
+        if (dir.empty()) dir = L"scripts";
+        bool absolute = dir.size() > 1 && (dir[1] == L':' || (dir[0] == L'\\' && dir[1] == L'\\'));
+        g_menuFile = (absolute ? dir : root + dir) + L"\\.data\\nineball_hud.json";
+        logf("settings: the vise-menu page's values are read from %ls", g_menuFile.c_str());
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(g_menuFile.c_str(), GetFileExInfoStandard, &fa)) {
+        g_menuBaseline = true;  // no file yet: whatever comes later is new
+        return;
+    }
+    if (CompareFileTime(&fa.ftLastWriteTime, &g_menuStamp) == 0) return;
+    std::string j;
+    if (!readSmallFile(g_menuFile, j)) return;  // being replaced: next second
+    g_menuStamp = fa.ftLastWriteTime;
+    double seq = 0, d = 0, m = 0, c = 0;
+    if (!jsonNumber(j, "seq", seq)) return;
+    uint32_t n = static_cast<uint32_t>(seq);
+    if (!g_menuBaseline) {
+        g_menuBaseline = true;
+        g_menuApplied = n;
+        mailboxState();
+        logf("settings: the vise-menu page's stored settings (number %u) are older than this session: NineBall.ini's are used", n);
+        return;
+    }
+    if (n == g_menuApplied) return;
+    g_menuApplied = n;
+    int oldD = g_difficulty;
+    bool oldM = g_marker, oldC = g_hud;
+    if (jsonNumber(j, "difficulty", d)) g_difficulty = nb::clampDifficulty(static_cast<int>(d + 0.5));
+    if (jsonNumber(j, "marker", m)) g_marker = m != 0;
+    if (jsonNumber(j, "calls", c)) g_hud = c != 0;
+    if (g_difficulty != oldD) iniWrite(L"ai", L"difficulty", g_difficulty);
+    if (g_marker != oldM) iniWrite(L"nineball", L"ball_marker", g_marker ? 1 : 0);
+    if (g_hud != oldC) iniWrite(L"nineball", L"hud", g_hud ? 1 : 0);
+    mailboxState();
+    logf("settings: from vise-menu (number %u): difficulty %d -> %d, ball marker %d -> %d, shot calls %d -> %d; saved to NineBall.ini", n, oldD,
+         g_difficulty, oldM, g_marker, oldC, g_hud);
+}
+
 void hint(const char* titleIn, const char* bodyIn, float seconds) {
     logf("hud: [%s] %s", titleIn, bodyIn);
     if (!g_hud || g_hudStyle == kHudLog) return;
-    if (g_hudStyle == kHudLuau && mailboxPost(titleIn, bodyIn, std::min(seconds, g_hudSeconds))) return;
-    if (g_hudStyle == kHudHint || g_hudStyle == kHudLuau) {
+    if (g_hudStyle == kHudLuau) {
+        // 1.8.0: never the hint box here (it is the big grey-purple panel); without the mailbox the call is in this log only
+        if (!mailboxPost(titleIn, bodyIn, std::min(seconds, g_hudSeconds))) {
+            static bool told;
+            if (!told) logf("hud luau: no mailbox: the calls are in this log only");
+            told = true;
+        }
+        return;
+    }
+    if (g_hudStyle == kHudHint) {
         // The text is kept alive here in case the hint box reads it after the call returns.
         static std::string kept[16];
         static int keptAt;
@@ -2577,6 +2724,29 @@ bool nativeHit(int sim, float heading, float power) {
 // (src\trap.hpp intercept) and, if the computer's own line does not reach the lowest ball first, writes the
 // plan's heading and power into the call's arguments before the native reads them. No ball has moved.
 // The plan is withdrawn as soon as the player's cue is active, a shot starts or the game is left.
+
+// 1.8.0: the planned shot as a player of [ai] difficulty plays it (src\skill.hpp), logged. The seed is the
+// session's (logged at load; [ai] seed) mixed with the shot number and the table, so a game can be replayed.
+uint32_t g_skillPlans;
+nb::ShotChoice skilled(const nb::XY* balls, const bool* on, int target, int lowest, const nb::ShotChoice& planned) {
+    if (g_difficulty >= 100) return planned;
+    uint64_t seed = g_skillSeed ^ (static_cast<uint64_t>(g_shots) * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(++g_skillPlans) << 40);
+    for (int i = 0; i < nb::kBalls; i++) {
+        uint32_t bx, by;
+        memcpy(&bx, &balls[i].x, 4);
+        memcpy(&by, &balls[i].y, 4);
+        seed = (seed ^ bx) * 0x100000001B3ull ^ by;
+    }
+    nb::SkillOut o = nb::applySkill(balls, on, target, planned, g_difficulty, seed);
+    logf("ai: skill %d: planned %s heading %.2f power %.2f -> played %s heading %.2f (%+.2f deg, sigma %.2f, %d draw(s)) power %.2f (x%.2f)%s; "
+         "by the model: first %d, %s%s%s",
+         g_difficulty, nb::shotKindName(planned.kind), planned.heading, planned.power, o.safety ? "SAFE INSTEAD:" : nb::shotKindName(o.shot.kind),
+         o.shot.heading, o.aimErr, o.sigma, o.draws, o.shot.power, o.powerScale, o.keptFoul ? ", a foul kept" : o.keptScratch ? ", a scratch kept" : "",
+         o.first == target ? lowest : o.first, o.shot.kind == nb::kShotPot ? (o.potted ? "pots" : "MISSES the pot") : "no pot tried",
+         o.legal ? ", legal" : ", a FOUL", o.cueIn ? ", cue ball in" : "");
+    return o.shot;
+}
+
 nb::ShotTable shotTable(const Snap& s) {
     nb::ShotTable t;
     for (int i = 0; i < nb::kBalls; i++) {
@@ -2604,11 +2774,12 @@ void icPlanTick(const Snap& s) {
         return;
     }
     int target = g_roles.slotOf(lowest);
-    nb::ShotChoice c = nb::chooseShot(now.pos, now.on, target);
-    if (c.kind == nb::kShotNone) {
+    nb::ShotChoice planned = nb::chooseShot(now.pos, now.on, target);
+    if (planned.kind == nb::kShotNone) {
         icWithdraw();
         return;
     }
+    nb::ShotChoice c = skilled(now.pos, now.on, target, lowest, planned);
     nb::InterceptPlan p;
     p.valid = true;
     p.sim = g_sim.id;
@@ -2618,14 +2789,18 @@ void icPlanTick(const Snap& s) {
     p.heading = c.heading;
     p.power = c.power;
     p.kind = c.kind;
+    // 1.8.0: below 100 every computer shot is the skill's, its own good line too; not the break (g_shots 0: the next
+    // shot is the first), where the game's own hard break at the 1 stands as in 1.7.1
+    p.always = g_difficulty < 100 && g_shots > 0;
     g_icPlan = p;
     g_aiPlan = c;
     trap::icPublish(p, g_sim.ptr);
     if (g_verbose)
         logf("ai: plan for the computer's next shot: %s at the %d, heading %.2f, power %.2f, margin %.1f; the cue ball by the model %s at "
-             "(%+.2f,%+.2f)%s%s; %d pot(s) turned down for the cue ball (used only if its own line misses the %d)",
+             "(%+.2f,%+.2f)%s%s; %d pot(s) turned down for the cue ball (%s%d)",
              nb::shotKindName(c.kind), lowest, c.heading, c.power, c.margin, c.cueIn ? "IN a pocket" : "up", c.cueRest.x, c.cueRest.y,
-             c.risky ? ", risky" : "", c.cueNear ? ", near a pocket" : "", c.rejected, lowest);
+             c.risky ? ", risky" : "", c.cueNear ? ", near a pocket" : "", c.rejected,
+             p.always ? "played whatever the computer aims at: difficulty " : "used only if its own line misses the ", p.always ? g_difficulty : lowest);
 }
 
 // The trap's decisions since the last tick, to the log.
@@ -2638,8 +2813,9 @@ void icDrainLog() {
             g_icReplaced = true;
             g_icLast = r;
             logf("ai: the computer's MISC::_HIT_POOL_CUE_BALL (code+0x%llX): its line (heading %.2f, power %.2f, offset (%.3f,%.3f)) reaches slot %d "
-                 "first, the %d is on: replaced in the call by heading %.2f, power %.2f, offset 0 (before any ball moved)",
-                 static_cast<unsigned long long>(r.ip - r.code), r.heading, r.power, r.off[0], r.off[1], r.theirs, r.target, r.newHeading, r.newPower);
+                 "first, slot %d is on: replaced in the call by heading %.2f, power %.2f, offset 0 (before any ball moved)%s",
+                 static_cast<unsigned long long>(r.ip - r.code), r.heading, r.power, r.off[0], r.off[1], r.theirs, r.target, r.newHeading, r.newPower,
+                 r.theirs == r.target ? "; its line was at the right ball, the difficulty's shot is played" : "");
         } else if (r.checked) {
             logf("ai: MISC::_HIT_POOL_CUE_BALL from the pool script (heading %.2f, power %.2f): left alone: %s%s", r.heading, r.power, r.why,
                  r.theirs >= 0 ? "" : "");
@@ -2672,7 +2848,7 @@ void aiTakeOver(const Snap& s) {
     if (lowest == 0) return;
     int target = g_roles.slotOf(lowest);
     int theirs = nb::firstContact(balls, on, s.heading);
-    if (theirs == target) {
+    if (theirs == target && (g_difficulty >= 100 || g_shots <= 1)) {  // 1.8.0: below 100 the skill's shot all the same (not the break)
         g_aiLeft++;
         logf("ai: shot %d: the opponent aims at the %d already (heading %.2f, power %.2f): left alone", g_shots, lowest, s.heading, s.power);
         return;
@@ -2682,6 +2858,7 @@ void aiTakeOver(const Snap& s) {
         logf("ai: shot %d: no shot could be worked out for the %d (cue ball or ball not on the bed): the opponent's shot stands", g_shots, lowest);
         return;
     }
+    plan = skilled(balls, on, target, lowest, plan);
     char how[200];
     switch (plan.kind) {
         case nb::kShotPot:
@@ -2729,6 +2906,59 @@ void aiVerify(const Snap& s) {
     if (++g_aiFails >= 2) {
         g_aiOff = true;
         logf("ai: the game did not take our shot twice: off for the rest of this game");
+    }
+}
+
+// ---- the ball on, shown on your turn (1.8.0, [nineball] ball_marker) ------------------------------------------
+// When your turn begins (your cue becomes active) and when the ball on changes while it is your turn, a warm light
+// pulses over the ball on for marker_seconds and fades out: GRAPHICS::DRAW_LIGHT_WITH_RANGE(position, r, g, b,
+// range, intensity), a light for the frame it is called in (VISE's native list has no ABI note for it; the
+// argument order is the long-known one). Never on the computer's turn, during a shot or after the game. Three
+// failed calls in a row: off for the session.
+int g_markBall;           // the ball lit for (0 none)
+bool g_markTurn;          // it was your turn at the last tick
+ULONGLONG g_markStart;
+int g_markFails;
+bool g_markDead;
+uint32_t g_markCalls;
+
+void markerTick(const Snap& s, ULONGLONG now) {
+    bool turn = g_marker && !g_markDead && g_phase == kPlay9 && !g_inShot && s.cue;
+    if (!turn) {
+        g_markTurn = false;
+        g_markBall = 0;
+        return;
+    }
+    int lowest = nb::lowestOn(g_roles, tableState(s));
+    if (lowest <= 0) return;
+    if (!g_markTurn || lowest != g_markBall) {
+        g_markTurn = true;
+        g_markBall = lowest;
+        g_markStart = now;
+        if (g_verbose) logf("marker: your turn, the %d is on: a light pulses over it for %.1f s", lowest, g_markerMs / 1000.0f);
+    }
+    ULONGLONG t = now - g_markStart;
+    if (t >= static_cast<ULONGLONG>(g_markerMs)) return;
+    int slot = g_roles.slotOf(lowest);
+    if (slot <= 0 || slot >= nb::kBalls || !s.b[slot].on) return;
+    const Ball& b = s.b[slot];
+    float sec = static_cast<float>(t) / 1000.0f, left = static_cast<float>(g_markerMs - t);
+    float pulse = 0.5f - 0.5f * std::cos(2.0f * nb::kPi * 1.5f * sec);  // 1.5 flashes a second, from dark
+    float fade = std::min(1.0f, left / (g_markerMs / 3.0f));             // the last third fades out
+    float h = b.z + 0.12f;                                               // 12 cm over the ball's centre
+    Vec3 at{s.origin[0] + s.right[0] * b.x + s.fwd[0] * b.y + s.up[0] * h, s.origin[1] + s.right[1] * b.x + s.fwd[1] * b.y + s.up[1] * h,
+            s.origin[2] + s.right[2] * b.x + s.fwd[2] * b.y + s.up[2] * h};
+    if (!vise::game::is_finite(at)) return;
+    bool ok = g_inv.invoke_void(N::GRAPHICS::DRAW_LIGHT_WITH_RANGE, at, static_cast<int32_t>(255), static_cast<int32_t>(214),
+                                static_cast<int32_t>(120), 0.30f, 0.5f + 9.5f * pulse * fade);
+    if (ok) {
+        g_markFails = 0;
+        if (g_markCalls++ == 0) logf("marker: first light drawn at (%.2f,%.2f,%.2f) over the %d", at.x, at.y, at.z, lowest);
+        return;
+    }
+    if (++g_markFails >= 3) {
+        g_markDead = true;
+        logf("marker: GRAPHICS::DRAW_LIGHT_WITH_RANGE failed 3 times in a row: the marker is off for this session");
     }
 }
 
@@ -2808,6 +3038,7 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
         icDrainLog();
         icPlanTick(s);
     }
+    markerTick(s, now);
     g_prev = s;
     g_prevValid = true;
 }
@@ -2897,6 +3128,7 @@ void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
     ULONGLONG now = GetTickCount64();
     hudTick(now);
+    settingsTick(now);
     trap::tick(now);
     if (g_phase == kIdle) {
         if (now < g_nextScan) return;
@@ -2944,13 +3176,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, ai_intercept %d, rules %d, research %d%s%s",
+    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, ai_intercept %d, rules %d, research %d%s%s; difficulty %d (seed 0x%llX), ball marker %d (%.1f s)",
          kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
          g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud,
          g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : g_hudStyle == kHudBottom ? "bottom" : g_hudStyle == kHudLuau ? "luau" : "log",
          g_hudStyle == kHudLuau ? ", kind " : "", g_hudStyle == kHudLuau ? g_hudKind.c_str() : "", g_hudSeconds, g_enforce,
          g_aiNine, g_aiNine && g_aiIntercept, g_rulesWanted, g_researchWanted,
-         g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "", g_trapWanted ? ", trap 1 (hardware breakpoints on 4 pool natives)" : "");
+         g_researchWanted ? (g_researchDumps ? " with dumps" : ", probe lines only") : "", g_trapWanted ? ", trap 1 (hardware breakpoints on 4 pool natives)" : "",
+         g_difficulty, static_cast<unsigned long long>(g_skillSeed), g_marker, g_markerMs / 1000.0f);
     if (g_rulesWanted && g_swap89) {
         g_rulesWanted = false;
         trap::g_rulesOn = false;
@@ -2960,7 +3193,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         logf("rules = 1: in 9-ball games the pool script is made to play 9-ball (no groups, the 8 a normal ball, balls 10-15 off the table, "
              "turns and fouls by the 9-ball ruling while the balls move and after they stop, the game won on the 9); every write is logged as a "
              "rules: line; 8-ball games are left alone (but for the 8's group put back if a 9-ball game changed it)");
-    if (g_hud && g_hudStyle == kHudLuau) mailboxOpen();  // early, so the companion script finds it before the first call
+    if (g_hudStyle == kHudLuau) mailboxOpen();  // early, so the companion script finds it before the first call (and the menu its settings)
     return VISE_OK;
 }
 

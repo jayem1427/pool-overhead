@@ -5,7 +5,31 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.7.1).** The first 1.7.0 game (details in `docs\game-notes.md`, "1.7.1"):
+**Status (1.8.0).** 1.7.1 played a whole 9-ball game correctly in the game. 1.8.0 is polish:
+
+- **A difficulty for the computer** (`[ai] difficulty`, 0 to 100, default 35; `src\skill.hpp`). 100 is the
+  1.7.1 opponent. Below that the computer plays its planned shot as a person would: the aim off by a small
+  random angle (larger on thin cuts, long shots and kicks), the power off a little, and now and then a hard
+  pot turned down for a plain hit on the lowest ball. A draw that would hit the wrong ball first, nothing,
+  or scratch is mostly drawn again with less error, so it still plays the lowest ball first nearly always.
+  Below 100 every computer shot is played this way, also when the game's own aim was already at the lowest
+  ball. By the shot model over 1200 seeded shots on random tables (`tests\rules_test.cpp`): at 35 it makes
+  about 56% of the pots it plans (84% of the easy ones), plays safe on 6%, fouls on about 1.4%; at 70: 78%,
+  0.2% fouls; at 0: 41%, 2.6% fouls; at 100: all of them. Each shot's error is an `ai: skill` line.
+- **A NineBall page in vise-menu** (F4 / Insert, *Extensions & Custom Menus*, *NineBall (9-ball)*):
+  difficulty easier / harder in steps of 5 (press the difficulty row for 35 again), the ball marker and
+  the shot calls on or off. Applied at once and saved to `NineBall.ini`. vise-menu offers plugins and
+  scripts only buttons and on/off switches, no slider (see [Known limits](#known-limits)).
+- **No more big grey-purple box.** The game refuses its notices while its camera shows the computer's
+  shot; 1.7.1's script then put the call in the game's hint box (the large panel with a `9-BALL` title).
+  1.8.0 tries the small notice again for a few seconds and never uses the hint box.
+- **The ball to hit is shown** (`ball_marker`): on your turn in 9-ball a warm light pulses over the lowest
+  ball for `marker_seconds` (3) when your turn starts and when that ball changes, then fades out. Never
+  on the computer's turn or after the game. Not seen in the game yet.
+
+Built and tested offline; not seen in the game yet.
+
+**1.7.1.** The first 1.7.0 game (details in `docs\game-notes.md`, "1.7.1"):
 
 - **The computer's aim simulates the shot.** Ball motion fitted to the logged shot records (sliding and
   rolling friction, cushions, ball-ball contacts, pocket mouths); the computer plays the lowest power that
@@ -122,7 +146,7 @@ With `rules = 0`, turns, groups and the end of the game are the game's 8-ball on
   the 9 in the middle, the others in a random order. The balls 10 to 15 are taken off the table.
   Picking 8-ball again before the break puts the game's own rack back.
 - **The referee.** After every shot the plugin reads the game's own record of it and calls it by
-  the WPA 9-ball rules, on screen (one of the game's notices through the companion script, or the hint box)
+  the WPA 9-ball rules, on screen (one of the game's small notices through the companion script)
   and in full in `vise.log`. It says whose shot it was (yours or the opponent's: the game makes your
   cue active when your turn begins):
   - the lowest ball on the table must be the first ball the cue ball hits;
@@ -172,9 +196,11 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 1. Install [VISE](https://github.com/letilav0/VISE/releases) beside your runner's exe (for larp, `bin\`).
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
 3. Copy `scripts\nineball_hud.luau` into VISE's `scripts\` folder (beside `plugins\`; VISE loads the
-   scripts there by itself). It shows the shot calls on screen; without it, use `hud_style = hint`.
-4. Start the game. `vise.log` shows `NineBall: 1.7.1 loaded: ...`, `NineBall: hud luau: mailbox at ...`
-   and `nineball_hud: NineBall's mailbox found at ...` once both are in.
+   scripts there by itself). It shows the shot calls on screen and adds the NineBall page to vise-menu;
+   without it, use `hud_style = hint` (and change the difficulty in `NineBall.ini`).
+4. Start the game. `vise.log` shows `NineBall: 1.8.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`,
+   `nineball_hud: NineBall's mailbox found at ...` and `nineball_hud: NineBall page added to vise-menu`
+   once both are in. If vise-menu does not list the page, use its *Refresh Script Menus* item.
 
 ## Settings (`NineBall.ini`)
 
@@ -188,13 +214,17 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 | `nineball` | `random_rack` | `1` | `0` = the balls 2 to 8 always in the same places |
 | `nineball` | `swap_8_and_9` | `0` | Workaround: the black 8-ball plays the 9, the striped 9 plays the 8 (see below) |
 | `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only |
-| `nineball` | `hud_style` | `luau` | `luau` = one of the game's notices, shown by `scripts\nineball_hud.luau`; `hint` = the game's hint box; `bottom` = the 1.3 try-out line (not readable); `prompt` = the 1.2 prompt line on your character; `log` = `vise.log` only |
+| `nineball` | `hud_style` | `luau` | `luau` = one of the game's notices, shown by `scripts\nineball_hud.luau` (never the hint box since 1.8.0); `hint` = the game's hint box (the big panel); `bottom` = the 1.3 try-out line (not readable); `prompt` = the 1.2 prompt line on your character; `log` = `vise.log` only |
 | `nineball` | `hud_kind` | `toast` | With `luau`: `tip`, `toast`, `banner`, `big`, `card`, or `cycle` (each call the next kind, its name in front) |
 | `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
 | `nineball` | `enforce` | `1` | After a legal 9-ball shot, put the cue ball back where it stopped if the game moved it (below) |
 | `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball (above) |
 | `nineball` | `ai_intercept` | `1` | With `ai_nine`: replace the computer's shot inside the game's own call, before any ball moves (above); `0` = the 1.4 replay only |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
+| `nineball` | `ball_marker` | `1` | On your turn in 9-ball a light pulses over the ball to hit first (1.8.0); `0` = off |
+| `nineball` | `marker_seconds` | `3` | How long it pulses (1 to 10) |
+| `ai` | `difficulty` | `35` | How well the computer plays, 0 (a beginner) to 100 (the 1.7.1 opponent); also in vise-menu |
+| `ai` | `seed` | `0` | The seed of the computer's errors; `0` = new each session (logged), else replayable |
 | `rules` | `rules` | `1` | The rules takeover (1.6.0, 1.7.0): in 9-ball games the pool script plays 9-ball (no groups, the 8 a normal ball, balls 10-15 off the table, turns, fouls and the win by the 9-ball ruling); every write logged; `0` = the 1.5 behaviour. Off with `swap_8_and_9 = 1` |
 | `research` | `research` | `0` | `1` = research mode (below): a few `probe` lines per shot |
 | `research` | `dumps` | `0` | `1` = also write the large dump files of 1.1.0 |
@@ -214,6 +244,24 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
   which is close enough to ball in hand behind the string. Switch off with `enforce = 0`.
 
 ## Known limits
+
+1.8.0:
+
+- **No slider in vise-menu.** vise-menu's extension items are buttons and on/off switches only, for Luau
+  scripts (`custom_menu.json`, `scripts\lib\menu_bridge.luau`) and for C++ plugins alike (its
+  `vise_menu_get_ext_v1` table registers submenus, actions and toggles), so the difficulty is set with
+  *Harder (+5)* / *Easier (-5)*. A script can only write its own storage, so the page saves the values to
+  `scripts\.data\nineball_hud.json`; the plugin reads that file once a second, applies the change and
+  writes it to `NineBall.ini` (`settings:` lines in `vise.log`). VISE's ImGui overlay has a real slider
+  (`vise.ui.slider_int`) but is off in this install (`enable_overlay=false`).
+- **The ball marker** uses `GRAPHICS::DRAW_LIGHT_WITH_RANGE`, a light for one frame, drawn each plugin tick;
+  VISE's native list has no ABI note for it and it has not been seen in the game yet. If it fails three
+  times in a row it switches itself off (`marker:` lines). The calls' `On: n.` still name the ball.
+- **A refused notice** (while the game's camera shows the computer's shot) is shown a few seconds late, or,
+  if the game keeps refusing for 6 s or a newer call comes, not at all (it is in `vise.log`).
+
+Earlier:
+
 
 With `rules = 1` (1.7.0) the points below about turns, groups, "STRIPE OFF TABLE" and the end are what
 the takeover addresses (not seen in the game yet). Its own limits: the 8 is "down" to the script all game,

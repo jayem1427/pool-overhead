@@ -6,7 +6,7 @@
 // native's handler stops the call before the handler reads its arguments (src\trap.hpp). This decides,
 // from the plan, the call's arguments and the table as it stands at that moment, whether the call's
 // heading and power are replaced by the plan's: only if the table is exactly the one the plan was made
-// for and the computer's own line does not reach the lowest ball first.
+// for and the computer's own line does not reach the lowest ball first (or, 1.8.0, plan.always: whatever its line).
 
 #pragma once
 #include <cmath>
@@ -28,6 +28,8 @@ struct InterceptPlan {
     ShotTable table;     // the balls the plan was made from
     float heading = 0, power = 0;
     int kind = 0;        // aim.hpp ShotKind
+    bool always = false; // 1.8.0: replace the call even when its own line reaches the lowest ball first ([ai] difficulty
+                         // under 100: every computer shot is the plugin's, played at that skill, src\skill.hpp)
 };
 
 enum IcVerdict { kIcLeave = 0, kIcReplace = 1 };
@@ -77,12 +79,12 @@ inline IcDecision interceptDecide(const InterceptPlan& p, int sim, float heading
         return d;
     }
     d.theirs = firstContact(now.pos, now.on, heading);
-    if (d.theirs == p.target) {
+    if (d.theirs == p.target && !p.always) {
         d.why = "the computer aims at the lowest ball already";
         return d;
     }
     d.verdict = kIcReplace;
-    d.why = "replaced";
+    d.why = d.theirs == p.target ? "replaced (the difficulty's shot)" : "replaced";
     return d;
 }
 

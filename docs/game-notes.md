@@ -554,3 +554,21 @@ and the plan line's margin, cue ball rest, risky / near a pocket and turned-down
 - Whether the bytecode of a program is one block starting at `+0xE8`, and how long it is: the
   dump takes everything up to the end of the memory region (at most 4 MB).
 - The scripts on disk could not be read (the archive is not in a readable form).
+
+## 1.8.0 (from the 1.7.1 game's log and screen grab; offline)
+
+- **The big grey-purple box.** In the 1.7.1 game the companion script's toast for call 13 ("Opponent: legal, 7
+  down, shoots again. On: 8.") was refused by `vise.gameui.notice` with `internal` while the game's camera showed
+  the computer's turn (the same refusal as call 2). 1.7.1's script then fell back to `VISE::_SHOW_HINT`, the
+  game's hint box: a large dark panel across the lower screen with the title (`9-BALL`) over a rule and the text.
+  It logged the refusal only once (`once("refused_toast")`), so call 13's fallback left no `nineball_hud` line.
+  1.8.0: the script retries the notice every 0.5 s for 6 s and never uses the hint box; the plugin no longer
+  falls back to the hint box in `hud_style = luau` either.
+- **The computer's own good lines.** Of the computer's 12 shots in that game, 10 were replaced in the call and
+  2 were left alone because the game's own aim was already at the lowest ball (both potted). With `[ai]
+  difficulty` under 100, `InterceptPlan.always` replaces those too, so every computer shot gets the difficulty's
+  error; at 100 they are left alone as in 1.7.1.
+- **vise-menu** (the installed `vise-menu.asi`): extension items are actions and toggles only: the Luau JSON
+  bridge (`custom_menu.json`, item types `action` / `toggle`) and the C++ table from `vise_menu_get_ext_v1`
+  (`vise_menu_register_submenu`, `_action`, `_toggle`, `_unregister_item`, `_unregister_submenu`; not in the
+  SDK headers). No slider or value item.

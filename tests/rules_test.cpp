@@ -8,6 +8,7 @@
 #include "../src/aim.hpp"
 #include "../src/bytecode.hpp"
 #include "../src/intercept.hpp"
+#include "../src/skill.hpp"
 #include "../src/rules.hpp"
 #include "../src/takeover.hpp"
 
@@ -590,6 +591,16 @@ int main() {
         CHECK(firstContact(now.pos, now.on, at3) == 3);
         d = interceptDecide(p, 2, at3, 2.5f, now, false);
         CHECK(d.verdict == kIcLeave && d.theirs == 3);
+        // 1.8.0, [ai] difficulty under 100 (plan.always): replaced all the same, the line at the 7 too
+        {
+            InterceptPlan a = p;
+            a.always = true;
+            CHECK(interceptDecide(a, 2, at3, 2.5f, now, false).verdict == kIcReplace);
+            CHECK(interceptDecide(a, 2, theirs, 2.5f, now, false).verdict == kIcReplace);
+            CHECK(interceptDecide(a, 2, at3, 2.5f, now, true).verdict == kIcLeave);  // never on your cue
+            a.table.pos[3].x += 0.01f;
+            CHECK(interceptDecide(a, 2, at3, 2.5f, now, false).verdict == kIcLeave);  // nor on another table
+        }
         // No plan, another table, the player's cue active, odd arguments: left alone.
         InterceptPlan none = p;
         none.valid = false;
@@ -1376,6 +1387,122 @@ int main() {
         // the players' group writes are not taken for the 8's
         for (int i = 0; i < n; i++)
             if (w[i].addr != wrote) CHECK(!take::isGroup8Write(w[i]));
+    }
+
+    // ---- 1.8.0: the opponent's skill (src\skill.hpp) -------------------------------------------------------------
+    {
+        // random mid-game tables: the cue ball and 1 to 7 balls of 1..9 in a row of numbers, the lowest on
+        SkillRng g(12345);
+        struct Tbl {
+            XY b[kBalls];
+            bool on[kBalls];
+            int target;
+            ShotChoice plan;
+        };
+        std::vector<Tbl> ts;
+        while (ts.size() < 150) {
+            Tbl t{};
+            for (int i = 0; i < kBalls; i++) {
+                t.on[i] = false;
+                t.b[i] = XY{0.70f, 0};
+            }
+            auto place = [&](int slot) {
+                for (int a = 0; a < 200; a++) {
+                    XY p{(g.uni() * 2 - 1) * 0.53f, (g.uni() * 2 - 1) * 1.14f};
+                    bool ok = true;
+                    for (int j = 0; j < kBalls; j++)
+                        if (t.on[j] && lenOf(XY{p.x - t.b[j].x, p.y - t.b[j].y}) < kBallD * 1.1f) ok = false;
+                    if (ok) {
+                        t.b[slot] = p;
+                        t.on[slot] = true;
+                        return;
+                    }
+                }
+            };
+            place(0);
+            int k = 1 + static_cast<int>(g.uni() * 7);
+            int start = 1 + static_cast<int>(g.uni() * (10 - k));
+            for (int n = start; n < start + k && n <= 9; n++) place(n);
+            t.target = -1;
+            for (int n = 1; n <= 9 && t.target < 0; n++)
+                if (t.on[n]) t.target = n;
+            if (t.target < 0) continue;
+            t.plan = chooseShot(t.b, t.on, t.target);
+            if (t.plan.kind == kShotNone) continue;
+            ts.push_back(t);
+        }
+        // difficulty 100 is the 1.7.1 planner exactly; chooseShot's new allowPot defaults to the old behaviour
+        int same = 0, potsPlanned = 0;
+        for (size_t i = 0; i < ts.size(); i++) {
+            const Tbl& t = ts[i];
+            SkillOut o = applySkill(t.b, t.on, t.target, t.plan, 100, i);
+            if (!o.changed && !o.safety && o.shot.kind == t.plan.kind && o.shot.heading == t.plan.heading && o.shot.power == t.plan.power) same++;
+            potsPlanned += t.plan.kind == kShotPot;
+            if (i < 20) {
+                ShotChoice again = chooseShot(t.b, t.on, t.target, true);
+                CHECK(again.kind == t.plan.kind && again.heading == t.plan.heading && again.power == t.plan.power);
+                ShotChoice noPot = chooseShot(t.b, t.on, t.target, false);
+                CHECK(noPot.kind != kShotPot);
+            }
+        }
+        CHECK(same == static_cast<int>(ts.size()));
+        CHECK(potsPlanned >= 60);
+        // the same seed, the same shot; other seeds, other shots
+        {
+            const Tbl& t = ts[3];
+            SkillOut a = applySkill(t.b, t.on, t.target, t.plan, 35, 777), b = applySkill(t.b, t.on, t.target, t.plan, 35, 777);
+            CHECK(a.shot.heading == b.shot.heading && a.shot.power == b.shot.power && a.safety == b.safety && a.draws == b.draws);
+            int differ = 0;
+            for (uint64_t s = 1; s <= 10; s++) differ += applySkill(t.b, t.on, t.target, t.plan, 35, s).shot.heading != a.shot.heading;
+            CHECK(differ >= 8);
+        }
+        // the knobs fall as the difficulty rises
+        for (int d = 0; d < 100; d += 5) {
+            SkillParams lo = skillParams(d), hi = skillParams(d + 5);
+            CHECK(hi.aimSigma <= lo.aimSigma && hi.powerSigma <= lo.powerSigma && hi.safetyChance <= lo.safetyChance && hi.keepFoul <= lo.keepFoul);
+        }
+        CHECK(skillParams(100).aimSigma == 0 && skillParams(-5).e == 1.0f && skillParams(250).e == 0.0f);
+        // over many seeded trials: pots made, fouls, wrong ball first
+        const int ds[] = {0, 20, 35, 50, 70, 85, 100};
+        float potRate[7] = {}, wrongRate[7] = {}, foulRate[7] = {}, easyRate[7] = {};
+        const int K = 8;
+        for (int di = 0; di < 7; di++) {
+            int shots = 0, made = 0, wrong = 0, legal = 0, safeties = 0, scratch = 0, easy = 0, easyMade = 0;
+            for (size_t i = 0; i < ts.size(); i++) {
+                const Tbl& t = ts[i];
+                for (int r = 0; r < K; r++) {
+                    SkillOut o = applySkill(t.b, t.on, t.target, t.plan, ds[di], i * 1000 + r);
+                    shots++;
+                    if (t.plan.kind == kShotPot && o.potted) made++;
+                    if (t.plan.kind == kShotPot && potHardness(t.plan) < 0.25f) {
+                        easy++;
+                        easyMade += o.potted;
+                    }
+                    if (t.plan.kind == kShotPot && o.safety) safeties++;
+                    wrong += o.first != t.target;
+                    legal += o.legal;
+                    scratch += o.cueIn;
+                    // never an absurd shot: within 6 degrees of the plan (or the safety's)
+                    if (!o.safety) CHECK(headingGap(o.shot.heading, t.plan.heading) <= 6.0f + 1e-3f);
+                }
+            }
+            potRate[di] = 100.0f * made / (potsPlanned * K);
+            wrongRate[di] = 100.0f * wrong / shots;
+            foulRate[di] = 100.0f * (shots - legal) / shots;
+            easyRate[di] = easy ? 100.0f * easyMade / easy : 100.0f;
+            printf("skill %3d: planned pots made %5.1f%% (easy ones %5.1f%%), turned down for a safety %4.1f%%; fouls %4.1f%% (wrong ball first or "
+                   "none %4.1f%%, scratch %4.1f%%) over %d shots\n",
+                   ds[di], potRate[di], easyRate[di], 100.0f * safeties / (potsPlanned * K), foulRate[di], wrongRate[di], 100.0f * scratch / shots, shots);
+        }
+        for (int di = 0; di + 1 < 7; di++) CHECK(potRate[di] <= potRate[di + 1] + 2.0f);  // more pots as it rises
+        CHECK(potRate[6] >= 99.0f && foulRate[6] <= 0.5f);                                   // 100: the planner
+        CHECK(potRate[2] >= 45.0f && potRate[2] <= 65.0f);                                   // 35: misses a real share
+        CHECK(easyRate[2] >= 72.0f && easyRate[2] <= 92.0f);                                 // ... but makes most easy ones
+        CHECK(easyRate[5] >= 90.0f);                                                         // 85: nearly all easy ones
+        CHECK(potRate[0] >= 15.0f && potRate[0] <= potRate[2]);
+        CHECK(foulRate[2] <= 6.0f && foulRate[0] <= 10.0f);                                  // fouls rare-ish
+        CHECK(wrongRate[0] <= 4.0f && wrongRate[2] <= 2.0f);                                 // the lowest ball first, mostly
+        for (int di = 4; di < 7; di++) CHECK(wrongRate[di] <= 0.5f);                         // 70 and up: practically never
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);
