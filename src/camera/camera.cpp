@@ -1,13 +1,14 @@
-// PoolOverhead: press R3 at a pool table for a top-down view of the shot.
+// Pool+ camera (PoolOverhead 2.1 until Pool+ 3.0): press R3 at a pool table for a top-down view of the shot.
 //
-// A VISE plugin (.asi in VISE's plugins\ folder, github.com/letilav0/VISE). Pressing R3
+// One of Pool+'s two features (src\PoolPlus.cpp wires it to VISE: attach, tick, detach). Pressing R3
 // (DualSense, read straight from the pad's HID reports; or an Xbox pad's right-stick click
 // through XInput) while the game's own camera is looking down at a table puts a scripted camera
 // straight above the table, squared to its rails. Only over a pool table: anywhere else R3 does nothing. It stays on, through shots, until R3 is
 // pressed again or the player walks away from the table.
 //
-// Settings in PoolOverhead.ini beside the .asi (all optional):
-//   [camera]  height = 2.25     metres above the table surface
+// Settings in PoolPlus.ini beside the .asi (all optional):
+//   [camera]  enabled = 1       read by src\PoolPlus.cpp: 0 = this feature is off
+//             height = 2.25     metres above the table surface
 //             table_fov = 48    field of view over a table that was found
 //             table_drop = 0.24 how far below the player's origin the table surface is
 //             near_clip = 1.4   start drawing this far from the camera (past the lamp)
@@ -35,6 +36,8 @@
 #include <vise_game.hpp>
 #include <vise_natives.hpp>
 
+#include "camera.hpp"
+
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
 #pragma comment(lib, "xinput.lib")
@@ -48,7 +51,6 @@ using vise::Vec3;
 HMODULE g_module;
 vise::Host g_host(nullptr);
 vise::game::NativeInvoker g_inv;
-vise_handle_t g_tick{};
 
 void logLine(const char* s) {
     if (g_host) g_host.log(VISE_LOG_INFO, s);
@@ -63,16 +65,10 @@ bool g_flip = false;  // turn the fixed view round, end for end
 BYTE g_dsMask = 0x80;          // DualSense buttons byte: L3 0x40, R3 0x80
 WORD g_xiMask = XINPUT_GAMEPAD_RIGHT_THUMB;
 
-// PoolOverhead.ini beside the plugin. Ignition renames plugins to NNN-<name>.asi for the load
-// order, so the ini keeps its own name rather than following the plugin's.
-std::wstring iniPath() {
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(g_module, p, MAX_PATH);
-    std::wstring s = p;
-    size_t slash = s.find_last_of(L"\\/");
-    s.resize(slash == std::wstring::npos ? 0 : slash + 1);
-    return s + L"PoolOverhead.ini";
-}
+// PoolPlus.ini beside the plugin, chosen by src\PoolPlus.cpp (Ignition renames plugins to NNN-<name>.asi
+// for the load order, so the ini keeps its own name rather than following the plugin's).
+std::wstring g_ini;
+std::wstring iniPath() { return g_ini; }
 
 float iniFloat(const std::wstring& ini, const wchar_t* key, float def) {
     wchar_t buf[64];
@@ -278,7 +274,7 @@ const Shape* tableShape(const NativeHandle& me, const NativeHandle& obj, float o
     Shape sh{model, shaped || listed, (f1 - f2) * 0.5f, (r1 - r2) * 0.5f, a >= b};
     char msg[240];
     sprintf_s(msg,
-              "PoolOverhead: table model 0x%016llX measures %.2f x %.2f m (middle %.2f m forward, %.2f m right of "
+              "Pool+ camera: table model 0x%016llX measures %.2f x %.2f m (middle %.2f m forward, %.2f m right of "
               "its origin): %s",
               static_cast<unsigned long long>(model), len, wid, sh.midF, sh.midR,
               shaped ? "a pool table" : listed ? "not pool-table shaped, but in table_models" : "not a pool table");
@@ -437,30 +433,39 @@ void VISE_CALL onTick(void*, double) {
 
 }  // namespace
 
-VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
-    const vise::Host api(host);
-    if (const auto st = api.check(); st != VISE_OK) return st;
-    if (g_host) return VISE_ERR_ALREADY_REGISTERED;
-    if (!host->unregister_tick || !api.has_capability("script_tick")) return VISE_ERR_NOT_SUPPORTED;
-    if (const auto st = vise::fill_info(info, "PoolOverhead", "2.1.0", "jayem1427"); st != VISE_OK) return st;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&onTick), &g_module);
+namespace poolplus::camera {
+
+void attach(const vise::Host& api, HMODULE module, const std::wstring& ini) {
+    g_module = module;
+    g_ini = ini;
     loadSettings();
-    if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
     char msg[160];
-    sprintf_s(msg, "PoolOverhead: %s toggles the overhead view at a pool table (height %.2f m, fov %.0f)",
+    sprintf_s(msg, "Pool+ camera: %s toggles the overhead view at a pool table (height %.2f m, fov %.0f)",
               g_dsMask == 0x40 ? "L3" : "R3", g_height, g_tableFov);
     logLine(msg);
-    return VISE_OK;
 }
 
-VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
-    if (g_host.get() != host) return;
-    (void)g_host.unregister_tick(g_tick);
+void VISE_CALL tick(void* user, double dt) { onTick(user, dt); }
+
+int key() { return g_key; }
+
+void stop() {
+    // From a tick, where natives can be called: hand the game's camera back first.
+    if (g_inv.ready()) {
+        g_on = false;
+        stopOverhead();
+    }
+    detach();
+}
+
+void detach() {
+    if (!g_host) return;
     hidClose();
-    logLine("PoolOverhead: unloaded");
+    logLine("Pool+ camera: unloaded");
     g_host = vise::Host(nullptr);
     g_inv = vise::game::NativeInvoker();
 }
+
+}  // namespace poolplus::camera

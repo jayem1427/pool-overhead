@@ -1,4 +1,4 @@
-// NineBall research mode (NineBall.ini: [research] research = 1). Included by NineBall.cpp.
+// Pool+ 9-ball research mode (PoolPlus.ini: [research] research = 1). Included by nineball.cpp.
 //
 // Read-only. It writes files under <VISE folder>\nineball-research\ that show what the game's pool
 // script is and what it keeps in memory, so that a later version can take the rules over:

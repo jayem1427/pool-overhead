@@ -1,4 +1,4 @@
-// NineBall: hardware breakpoints on four pool natives. Included by NineBall.cpp after research.hpp.
+// Pool+ 9-ball: hardware breakpoints on four pool natives. Included by nineball.cpp after research.hpp.
 //
 // Two users, each behind its own ini switch:
 //   * research ([research] trap = 1): "catch the pool script in the act". Notes every distinct script

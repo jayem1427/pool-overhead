@@ -1,18 +1,19 @@
 --!strict
--- NineBall HUD companion (install as <VISE folder>\scripts\nineball_hud.luau).
+-- Pool+ HUD companion (install as <VISE folder>\scripts\poolplus_hud.luau). Until Pool+ 3.0 it was NineBall's
+-- nineball_hud.luau; it serves Pool+'s 9-ball.
 --
--- 1. The shot calls on screen. The NineBall plugin cannot post the game's own notices: VISE gives those
+-- 1. The shot calls on screen. The Pool+ plugin cannot post the game's own notices: VISE gives those
 --    (vise.gameui) to Luau scripts only. So the plugin writes each shot call into a small mailbox in a page of
 --    its own memory, and this script reads it every tick (vise.memory.read is a checked read: nil when nothing
 --    is there) and shows each new call with vise.gameui.notice.
--- 2. (1.8.0) A NineBall page in vise-menu (F4 / Insert, Extensions): the opponent's difficulty (easier / harder;
+-- 2. (NineBall 1.8.0) A Pool+ page in vise-menu (F4 / Insert, Extensions): the opponent's difficulty (easier / harder;
 --    vise-menu gives scripts buttons and switches, no slider), the ball marker and the shot calls on or off. A
 --    script can write no file but its own storage, so a change goes to vise.storage (scripts\.data\
---    nineball_hud.json); the plugin reads that file, applies the change at once, saves it in NineBall.ini and
+--    poolplus_hud.json); the plugin reads that file, applies the change at once, saves it in PoolPlus.ini and
 --    says so in the mailbox.
 --
 -- Mailbox (version 2, 512 bytes, at the first free one of the addresses below):
---   0 "NINEBALL"  8 u32 version  12 u32 seq  16 f32 seconds  20 u32 process id
+--   0 "POOLPLUS" (NineBall 1.8.0's said "NINEBALL")  8 u32 version  12 u32 seq  16 f32 seconds  20 u32 process id
 --   24 kind[16]   40 title[32]   72 text[180]   252 u32 seq again
 --   256 u32 stSeq  260 i32 difficulty  264 u32 flags (1 marker, 2 calls)  268 u32 applied  272 u32 stSeq again
 -- seq / stSeq are odd while the plugin writes; a block is read when both copies are equal and even.
@@ -45,7 +46,7 @@ local function once(key: string, message: string)
         return
     end
     told[key] = true
-    vise.log("nineball_hud: " .. message)
+    vise.log("poolplus_hud: " .. message)
 end
 
 local function cstr(b: buffer, offset: number, count: number): string
@@ -68,7 +69,7 @@ local function readBox(address: number): (buffer?, number)
         end
     end
     local data = b :: buffer
-    if buffer.readstring(data, 0, 8) ~= "NINEBALL" then
+    if buffer.readstring(data, 0, 8) ~= "POOLPLUS" then
         return nil, 0
     end
     local version = buffer.readu32(data, 8)
@@ -105,9 +106,9 @@ local function tryNotice(p: Pending): boolean
     if ok and type(id) == "number" then
         current = id
         if p.tries > 0 then
-            vise.log(string.format("nineball_hud: shown as %s (notice %d) after %d refusal(s), %.1f s late: %s", p.kind, id, p.tries, p.age, p.line))
+            vise.log(string.format("poolplus_hud: shown as %s (notice %d) after %d refusal(s), %.1f s late: %s", p.kind, id, p.tries, p.age, p.line))
         else
-            vise.log(string.format("nineball_hud: shown as %s (notice %d): %s", p.kind, id, p.line))
+            vise.log(string.format("poolplus_hud: shown as %s (notice %d): %s", p.kind, id, p.line))
         end
         return true
     end
@@ -124,13 +125,13 @@ local function show(kind: string, title: string, text: string, seconds: number)
         line = "[" .. use .. "] " .. line
     end
     if pending ~= nil then
-        vise.log(string.format("nineball_hud: a call never shown (refused %d time(s): %s), replaced by a newer one: %s", pending.tries, pending.why, pending.line))
+        vise.log(string.format("poolplus_hud: a call never shown (refused %d time(s): %s), replaced by a newer one: %s", pending.tries, pending.why, pending.line))
         pending = nil
     end
     local p: Pending = { kind = use, line = line, seconds = seconds, age = 0, wait = RETRY_EVERY, tries = 0, why = "" }
     if not tryNotice(p) then
         p.tries = 1
-        vise.log(string.format("nineball_hud: the game's %s notice was refused (%s): trying again for %.0f s", use, p.why, RETRY_FOR))
+        vise.log(string.format("poolplus_hud: the game's %s notice was refused (%s): trying again for %.0f s", use, p.why, RETRY_FOR))
         pending = p
     end
 end
@@ -152,7 +153,7 @@ local function retryTick(dt: number)
     end
     p.tries += 1
     if p.age >= RETRY_FOR then
-        vise.log(string.format("nineball_hud: not shown: the game refused the %s notice %d time(s) over %.1f s (%s); see vise.log for the call: %s", p.kind, p.tries, p.age, p.why, p.line))
+        vise.log(string.format("poolplus_hud: not shown: the game refused the %s notice %d time(s) over %.1f s (%s); see vise.log for the call: %s", p.kind, p.tries, p.age, p.why, p.line))
         pending = nil
     end
 end
@@ -165,7 +166,7 @@ do
     if ok then
         MenuBridge = m
     else
-        once("nobridge", "VISE's scripts\\lib\\menu_bridge.luau could not be loaded (" .. tostring(m) .. "): no NineBall page in vise-menu; NineBall.ini still sets everything")
+        once("nobridge", "VISE's scripts\\lib\\menu_bridge.luau could not be loaded (" .. tostring(m) .. "): no Pool+ page in vise-menu; PoolPlus.ini still sets everything")
     end
 end
 
@@ -214,10 +215,10 @@ local function store()
     mySeq += 1
     local okc, res = pcall(vise.storage.set, "settings", { seq = mySeq, difficulty = difficulty, marker = marker, calls = calls })
     local ok = okc and res ~= false
-    vise.log(string.format("nineball_hud: menu: difficulty %d, ball marker %s, shot calls %s (change %d%s)", difficulty, tostring(marker), tostring(calls), mySeq,
-        if ok then "; NineBall applies it within a second" else "; could NOT be stored"))
+    vise.log(string.format("poolplus_hud: menu: difficulty %d, ball marker %s, shot calls %s (change %d%s)", difficulty, tostring(marker), tostring(calls), mySeq,
+        if ok then "; Pool+ applies it within a second" else "; could NOT be stored"))
     -- a small notice too, in case vise-menu shows the page's new label only after "Refresh Script Menus"
-    show("toast", "", string.format("NineBall: opponent difficulty %d of 100 (%s)%s", difficulty, describe(difficulty),
+    show("toast", "", string.format("Pool+: opponent difficulty %d of 100 (%s)%s", difficulty, describe(difficulty),
         if ok then "" else " - could not be saved"), 2.5)
 end
 
@@ -239,7 +240,7 @@ local function buildMenu()
         bridge = MenuBridge.new()
         local okc, raw = pcall(vise.menu.poll_cmd)
         lastCmd = if okc and type(raw) == "string" then raw else nil
-        page = bridge:add_menu("nineball", "NineBall (9-ball)", "The computer opponent's difficulty, the ball marker and the shot calls. Saved to NineBall.ini.")
+        page = bridge:add_menu("poolplus", "Pool+", "9-ball: the computer opponent's difficulty, the ball marker and the shot calls. Saved to PoolPlus.ini.")
         page:add_action("difficulty", "Opponent difficulty", "How well the computer plays 9-ball: 100 = near perfect (the 1.7.1 opponent), 35 = a fair casual player (the default). Press to set 35 again.", function()
             setDifficulty(DEFAULT_DIFFICULTY)
         end)
@@ -263,9 +264,9 @@ local function buildMenu()
     if not ok then
         bridge = nil
         page = nil
-        once("menufail", "the NineBall page could not be added to vise-menu (" .. tostring(err) .. ")")
+        once("menufail", "the Pool+ page could not be added to vise-menu (" .. tostring(err) .. ")")
     else
-        vise.log("nineball_hud: NineBall page added to vise-menu (Extensions)")
+        vise.log("poolplus_hud: Pool+ page added to vise-menu (Extensions)")
     end
 end
 
@@ -332,7 +333,7 @@ vise.on_tick(function(dt: number)
                 -- what is there already is old news
                 lastSeq = buffer.readu32(b, 12)
                 stLast = -1
-                vise.log(string.format("nineball_hud: NineBall's mailbox found at 0x%X (version %d); calls are shown as the game's notices", address, buffer.readu32(b, 8)))
+                vise.log(string.format("poolplus_hud: Pool+'s mailbox found at 0x%X (version %d); calls are shown as the game's notices", address, buffer.readu32(b, 8)))
                 break
             end
         end

@@ -1,16 +1,16 @@
-// Tests for src\rules.hpp: the rack and the 9-ball ruling. No game needed. Run with tests\run.cmd.
+// Tests for src\nineball\rules.hpp: the rack and the 9-ball ruling. No game needed. Run with tests\run.cmd.
 
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
-#include "../src/aim.hpp"
-#include "../src/bytecode.hpp"
-#include "../src/intercept.hpp"
-#include "../src/skill.hpp"
-#include "../src/rules.hpp"
-#include "../src/takeover.hpp"
+#include "../src/nineball/aim.hpp"
+#include "../src/nineball/bytecode.hpp"
+#include "../src/nineball/intercept.hpp"
+#include "../src/nineball/skill.hpp"
+#include "../src/nineball/rules.hpp"
+#include "../src/nineball/takeover.hpp"
 
 using namespace nb;
 

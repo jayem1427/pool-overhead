@@ -1,6 +1,7 @@
-// NineBall: 9-ball for the pool minigame, with a choice of 8-ball or 9-ball when a game starts.
+// Pool+ 9-ball (NineBall 1.8.0 until Pool+ 3.0): 9-ball for the pool minigame, with a choice of 8-ball or
+// 9-ball when a game starts.
 //
-// A VISE plugin (.asi in VISE's plugins\ folder, github.com/letilav0/VISE), for game build 1.0.2.1.
+// One of Pool+'s two features (src\PoolPlus.cpp wires it to VISE: attach, tick, detach), for game build 1.0.2.1.
 //
 // What it does, and through what:
 //   * Finds the pool game. The game keeps one "pool table simulation" per game of pool; the plugin
@@ -17,7 +18,7 @@
 //
 //   * The computer opponent (ai_nine): its shots that would not hit the lowest ball first are replaced
 //     by a shot at the lowest ball (src\aim.hpp: pot, straight hit, kicks, last-resort safety).
-//   * The calls on screen: by default through the companion Luau script scripts\nineball_hud.luau,
+//   * The calls on screen: by default through the companion Luau script scripts\poolplus_hud.luau,
 //     which shows them as the game's own notices (hud_style = luau).
 //   * Research mode (ini, off by default; src\research.hpp): writes what the pool script is and
 //     what it keeps in memory to files, read-only, so a later version can take the rules over.
@@ -26,8 +27,8 @@
 //   * ai_intercept (1.5.0; src\trap.hpp, src\intercept.hpp): the computer's shot is replaced inside the
 //     game's own MISC::_HIT_POOL_CUE_BALL call, before any ball moves; the 1.4 replay is the fallback.
 //
-// Everything it sees and decides goes to vise.log with "NineBall:" in front.
-// Settings: NineBall.ini beside the .asi. The game facts this is built on: docs\game-notes.md.
+// Everything it sees and decides goes to vise.log with "Pool+ 9-ball:" in front.
+// Settings: PoolPlus.ini beside the .asi ([game], [nineball], [ai], [rules], [research], [debug]). The game facts this is built on: docs\game-notes.md.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -56,6 +57,7 @@
 #include "bytecode.hpp"
 #include "intercept.hpp"
 #include "takeover.hpp"
+#include "nineball.hpp"
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
@@ -67,17 +69,15 @@ namespace N = vise::natives;
 using vise::NativeHandle;
 using vise::Vec3;
 
-constexpr char kVersion[] = "1.8.0";
-
 HMODULE g_module;
 vise::Host g_host(nullptr);
 vise::game::NativeInvoker g_inv;
-vise_handle_t g_tick{};
+std::wstring g_ini;  // PoolPlus.ini (src\PoolPlus.cpp chooses it)
 
 void logf(const char* fmt, ...) {
     if (!g_host) return;
     char buf[1100];
-    int n = sprintf_s(buf, "NineBall: ");
+    int n = sprintf_s(buf, "Pool+ 9-ball: ");
     va_list ap;
     va_start(ap, fmt);
     int m = vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
@@ -122,7 +122,7 @@ std::wstring pluginDir() {
     return s;
 }
 
-// NineBall.ini beside the plugin, whatever the plugin file is called (Ignition renames plugins).
+// PoolPlus.ini beside the plugin, whatever the plugin file is called (Ignition renames plugins).
 std::wstring iniStr(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, const wchar_t* def) {
     wchar_t buf[128];
     GetPrivateProfileStringW(sec, key, def, buf, 128, ini.c_str());
@@ -147,7 +147,7 @@ float iniFloat(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, 
     return end == s.c_str() ? def : static_cast<float>(v);
 }
 bool usableKey(int vk) {
-    // Not the keys other mods on this setup use: B (PoolOverhead), F4..F11, Page Up/Down (VISE's
+    // Not the keys other mods on this setup use: B (Pool+'s camera, once PoolOverhead), F4..F11, Page Up/Down (VISE's
     // trainer), Home and Insert (x3GPS).
     if (vk <= 0 || vk > 0xFE) return false;
     if (vk == 'B' || (vk >= VK_F4 && vk <= VK_F11) || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_INSERT)
@@ -159,7 +159,7 @@ bool g_researchWanted, g_researchFull, g_researchDumps;
 std::vector<uint32_t> g_probeList;
 
 void loadSettings() {
-    std::wstring ini = pluginDir() + L"NineBall.ini";
+    const std::wstring& ini = g_ini;
     std::wstring mode = iniStr(ini, L"game", L"mode", L"choose");
     if (mode == L"8" || _wcsicmp(mode.c_str(), L"8ball") == 0) g_mode = kAlways8;
     else if (mode == L"9" || _wcsicmp(mode.c_str(), L"9ball") == 0) g_mode = kAlways9;
@@ -945,9 +945,9 @@ void hudTick(ULONGLONG now) {
 // vise-luau's vise_luau_queue_source cannot be used while it watches the scripts folder (it answers
 // "unavailable"; VISE's README: one or the other). So the plugin keeps a small mailbox in a page of its
 // own, at the first of a few fixed addresses that is free, and the companion script
-// scripts\nineball_hud.luau (in this repository) reads it each tick with vise.memory.read (a checked
+// scripts\poolplus_hud.luau (in this repository) reads it each tick with vise.memory.read (a checked
 // read) and shows each new call with vise.gameui.notice. Nothing of the game's is written.
-// Layout (version 2, 1.8.0; 512 bytes): "NINEBALL", u32 version 2, u32 seq, f32 seconds, u32 process id,
+// Layout (version 2, 1.8.0; 512 bytes): "POOLPLUS" (Pool+ 3.0; NineBall 1.8.0 wrote "NINEBALL"), u32 version 2, u32 seq, f32 seconds, u32 process id,
 // char kind[16], char title[32], char text[180], u32 seq again (seq is odd while the plugin writes); then the
 // settings the script shows in vise-menu: u32 stSeq, i32 difficulty, u32 flags (bit 0 ball marker, bit 1 shot calls
 // on screen), u32 the script's settings number the plugin applied last, u32 stSeq again (odd while written).
@@ -974,7 +974,7 @@ static_assert(offsetof(Mailbox, seq) == 12 && offsetof(Mailbox, seconds) == 16 &
                   offsetof(Mailbox, title) == 40 && offsetof(Mailbox, text) == 72 && offsetof(Mailbox, seqTail) == 252 &&
                   offsetof(Mailbox, stSeq) == 256 && offsetof(Mailbox, difficulty) == 260 && offsetof(Mailbox, flags) == 264 &&
                   offsetof(Mailbox, applied) == 268 && offsetof(Mailbox, stSeqTail) == 272,
-              "the offsets scripts\\nineball_hud.luau reads");
+              "the offsets scripts\\poolplus_hud.luau reads");
 Mailbox* g_box;
 bool g_boxTried;
 std::string g_hudKind = "tip";
@@ -1008,14 +1008,14 @@ bool mailboxOpen() {
             continue;
         }
         g_box = static_cast<Mailbox*>(p);
-        memcpy(g_box->magic, "NINEBALL", 8);
+        memcpy(g_box->magic, "POOLPLUS", 8);
         g_box->version = 2;
         g_box->pid = GetCurrentProcessId();
         g_box->seq = g_box->seqTail = 0;
         g_box->stSeq = g_box->stSeqTail = 0;
         mailboxState();
-        logf("hud luau: mailbox at 0x%llX (version 2); scripts\\nineball_hud.luau shows the calls as game notices (kind %s) and the "
-             "NineBall page in vise-menu (Extensions)",
+        logf("hud luau: mailbox at 0x%llX (version 2); scripts\\poolplus_hud.luau shows the calls as game notices (kind %s) and the "
+             "Pool+ page in vise-menu (Extensions)",
              static_cast<unsigned long long>(at), g_hudKind.c_str());
         return true;
     }
@@ -1049,12 +1049,12 @@ bool mailboxPost(const char* title, const char* text, float seconds) {
 }
 
 // ---- settings changed in vise-menu (1.8.0) -----------------------------------------------------------------
-// The companion script keeps a NineBall page in vise-menu's Extensions (vise.menu, VISE's menu_bridge): the
+// The companion script keeps a Pool+ page in vise-menu's Extensions (vise.menu, VISE's menu_bridge): the
 // opponent's difficulty (easier / harder in steps of 5: vise-menu's script items are buttons and switches, it has
 // no slider for scripts), the ball marker and the shot calls. A script cannot write files other than its own
-// storage (vise.storage: <scripts>\.data\nineball_hud.json), so it stores {seq, difficulty, marker, calls} there
-// and the plugin reads that file when it changes, applies the values at once, writes them to NineBall.ini and tells
-// the script through the mailbox. The number the file has when the plugin loads is old news (NineBall.ini wins).
+// storage (vise.storage: <scripts>\.data\poolplus_hud.json), so it stores {seq, difficulty, marker, calls} there
+// and the plugin reads that file when it changes, applies the values at once, writes them to PoolPlus.ini and tells
+// the script through the mailbox. The number the file has when the plugin loads is old news (PoolPlus.ini wins).
 std::wstring g_menuFile;
 FILETIME g_menuStamp;
 ULONGLONG g_menuNext;
@@ -1093,21 +1093,21 @@ bool readSmallFile(const std::wstring& path, std::string& out) {
 void iniWrite(const wchar_t* sec, const wchar_t* key, int value) {
     wchar_t v[16];
     swprintf_s(v, L"%d", value);
-    if (!WritePrivateProfileStringW(sec, key, v, (pluginDir() + L"NineBall.ini").c_str()))
-        logf("settings: NineBall.ini could not be written (%lu): the change holds for this session only", GetLastError());
+    if (!WritePrivateProfileStringW(sec, key, v, g_ini.c_str()))
+        logf("settings: PoolPlus.ini could not be written (%lu): the change holds for this session only", GetLastError());
 }
 
 void settingsTick(ULONGLONG now) {
     if (now < g_menuNext) return;
     g_menuNext = now + 1000;
     if (g_menuFile.empty()) {
-        // vise.storage keeps the script's values in <scripts_dir>\.data\nineball_hud.json; scripts_dir is vise.ini's
+        // vise.storage keeps the script's values in <scripts_dir>\.data\poolplus_hud.json; scripts_dir is vise.ini's
         // (relative to VISE's folder, the one above plugins\), "scripts" by default
         std::wstring root = pluginDir() + L"..\\";
         std::wstring dir = iniStr(root + L"vise.ini", L"vise", L"scripts_dir", L"scripts");
         if (dir.empty()) dir = L"scripts";
         bool absolute = dir.size() > 1 && (dir[1] == L':' || (dir[0] == L'\\' && dir[1] == L'\\'));
-        g_menuFile = (absolute ? dir : root + dir) + L"\\.data\\nineball_hud.json";
+        g_menuFile = (absolute ? dir : root + dir) + L"\\.data\\poolplus_hud.json";
         logf("settings: the vise-menu page's values are read from %ls", g_menuFile.c_str());
     }
     WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -1126,7 +1126,7 @@ void settingsTick(ULONGLONG now) {
         g_menuBaseline = true;
         g_menuApplied = n;
         mailboxState();
-        logf("settings: the vise-menu page's stored settings (number %u) are older than this session: NineBall.ini's are used", n);
+        logf("settings: the vise-menu page's stored settings (number %u) are older than this session: PoolPlus.ini's are used", n);
         return;
     }
     if (n == g_menuApplied) return;
@@ -1140,7 +1140,7 @@ void settingsTick(ULONGLONG now) {
     if (g_marker != oldM) iniWrite(L"nineball", L"ball_marker", g_marker ? 1 : 0);
     if (g_hud != oldC) iniWrite(L"nineball", L"hud", g_hud ? 1 : 0);
     mailboxState();
-    logf("settings: from vise-menu (number %u): difficulty %d -> %d, ball marker %d -> %d, shot calls %d -> %d; saved to NineBall.ini", n, oldD,
+    logf("settings: from vise-menu (number %u): difficulty %d -> %d, ball marker %d -> %d, shot calls %d -> %d; saved to PoolPlus.ini", n, oldD,
          g_difficulty, oldM, g_marker, oldC, g_hud);
 }
 
@@ -2429,7 +2429,7 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
     if (r.win) {
         g_phase = kOver9;
         hint("9-BALL", g_byPlayer ? "The 9 is down on a legal shot: you win the rack." : "The 9 is down on a legal shot: the opponent wins the rack.", 6.0f);
-        logf("game: 9-ball rack won by %s at shot %d; %s; NineBall only watches from here and logs what the game does next",
+        logf("game: 9-ball rack won by %s at shot %d; %s; Pool+ only watches from here and logs what the game does next",
              g_byPlayer ? "you" : "the opponent", g_shots,
              rulesActive() ? "the rules takeover told the pool script (winner and game over, see the rules: lines)"
                            : "the game's own script does not know (rules takeover off): it plays on by 8-ball rules");
@@ -2595,9 +2595,9 @@ void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
     g_phase = kPre;
     if (g_mode == kAlways8) {
         g_phase = kWatch8;
-        logf("choice: 8-ball (mode = 8 in NineBall.ini)");
+        logf("choice: 8-ball (mode = 8 in PoolPlus.ini)");
     } else if (g_mode == kAlways9) {
-        logf("choice: 9-ball (mode = 9 in NineBall.ini)");
+        logf("choice: 9-ball (mode = 9 in PoolPlus.ini)");
         g_pending9 = true;
         g_pendingUntil = now + 15000;
     } else {
@@ -3089,7 +3089,7 @@ void idleTick(const SimRef* sims, int n, ULONGLONG now) {
          "%s; aiming %d, cue %d, frame %d%s",
          best->id, n, bestSnap.origin[0], bestSnap.origin[1], bestSnap.origin[2], bestDist, bestSnap.objs, bestSnap.onCount,
          opening ? "the game's opening 8-ball rack" : allOn(bestSnap) ? "all balls up but NOT in the game's opening rack" : "balls already down",
-         bestSnap.aiming, bestSnap.cue, bestSnap.frame, first ? "; it was there when NineBall first looked" : "");
+         bestSnap.aiming, bestSnap.cue, bestSnap.frame, first ? "; it was there when Pool+ first looked" : "");
     if (g_verbose) logBalls("when found", bestSnap);
     if (g_logThreads) logNewThreads();
     // The research files first: reading the script heap takes a moment, and the choice list is on a timer.
@@ -3155,14 +3155,11 @@ void VISE_CALL onTick(void*, double) {
 
 }  // namespace
 
-VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
-    const vise::Host api(host);
-    if (const auto st = api.check(); st != VISE_OK) return st;
-    if (g_host) return VISE_ERR_ALREADY_REGISTERED;
-    if (!host->unregister_tick || !api.has_capability("script_tick")) return VISE_ERR_NOT_SUPPORTED;
-    if (const auto st = vise::fill_info(info, "NineBall", kVersion, "jayem1427"); st != VISE_OK) return st;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&onTick), &g_module);
+namespace poolplus::nineball {
+
+void attach(const vise::Host& api, HMODULE module, const std::wstring& ini) {
+    g_module = module;
+    g_ini = ini;
     loadSettings();
     g_hudKind.clear();
     for (wchar_t ch : g_hudKindW) g_hudKind.push_back(static_cast<char>(ch));
@@ -3173,11 +3170,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     trap::g_resOn = g_trapWanted;
     trap::g_rulesOn = g_rulesWanted;
     trap::g_icWanted = g_aiNine && g_aiIntercept;
-    if (const auto st = api.register_tick(onTick, nullptr, &g_tick); st != VISE_OK) return st;
     g_host = api;
     g_inv.bind(api);
-    logf("%s loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, ai_intercept %d, rules %d, research %d%s%s; difficulty %d (seed 0x%llX), ball marker %d (%.1f s)",
-         kVersion, g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
+    logf("loaded: mode %s, picker %s (%d s), keys 0x%02X/0x%02X, table within %.1f m, random rack %d, swap 8 and 9 %d, hud %d (%s%s%s, %.1f s), enforce %d, ai_nine %d, ai_intercept %d, rules %d, research %d%s%s; difficulty %d (seed 0x%llX), ball marker %d (%.1f s)",
+         g_mode == kChoose ? "choose" : g_mode == kAlways8 ? "8" : "9", g_picker == kPickMenu ? "menu" : "dpad", g_menuMs / 1000,
          g_key8, g_key9, g_tableDist, g_randomRack, g_swap89, g_hud,
          g_hudStyle == kHudPrompt ? "prompt" : g_hudStyle == kHudHint ? "hint" : g_hudStyle == kHudBottom ? "bottom" : g_hudStyle == kHudLuau ? "luau" : "log",
          g_hudStyle == kHudLuau ? ", kind " : "", g_hudStyle == kHudLuau ? g_hudKind.c_str() : "", g_hudSeconds, g_enforce,
@@ -3194,12 +3190,24 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
              "turns and fouls by the 9-ball ruling while the balls move and after they stop, the game won on the 9); every write is logged as a "
              "rules: line; 8-ball games are left alone (but for the 8's group put back if a 9-ball game changed it)");
     if (g_hudStyle == kHudLuau) mailboxOpen();  // early, so the companion script finds it before the first call (and the menu its settings)
-    return VISE_OK;
 }
 
-VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
-    if (g_host.get() != host) return;
-    (void)g_host.unregister_tick(g_tick);
+void VISE_CALL tick(void* user, double dt) { onTick(user, dt); }
+
+void keys(int& key8, int& key9) {
+    key8 = g_key8;
+    key9 = g_key9;
+}
+
+void stop(const char* why) {
+    // From a tick, where natives can be called: a game being followed is left as at its end.
+    logf("off: %s", why);
+    if (g_inv.ready() && g_phase != kIdle) leave(why, nullptr);
+    detach();
+}
+
+void detach() {
+    if (!g_host) return;
     hidClose();
     trap::shutdown();
     mailboxClose();
@@ -3210,3 +3218,5 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     g_host = vise::Host(nullptr);
     g_inv = vise::game::NativeInvoker();
 }
+
+}  // namespace poolplus::nineball

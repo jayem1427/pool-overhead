@@ -6,3 +6,4 @@ SDK/
 dist/
 vise-sdk/
 ignition-entry.json
+__pycache__/
