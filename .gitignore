@@ -1,8 +1,0 @@
-bin/
-SDK/
-*.obj
-*.exp
-*.lib
-dist/
-vise-sdk/
-ignition-entry.json
