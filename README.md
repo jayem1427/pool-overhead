@@ -24,6 +24,10 @@ shot ruled correctly.
 
 ## Screenshots
 
+![The 9-ball rack: the balls 1 to 9 in a diamond, the 1 at the front](docs/screenshots/rack.jpg)
+
+**The 9-ball rack:** the balls 1 to 9 in a diamond, the 1 at the front, ready for the break.
+
 | | |
 |---|---|
 | ![The overhead camera in a 9-ball game: only the balls 1 to 9 are on the table](docs/screenshots/overhead.jpg) | ![Lining up the 9 from overhead](docs/screenshots/overhead-9.jpg) |
