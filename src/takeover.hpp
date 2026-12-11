@@ -295,6 +295,21 @@ inline int planBase(const View& v, Write* out, int room) {
     return n;
 }
 
+// 1.7.1: the ball 8 group write leaks into the next game. Between games the script resets the ball states but not the
+// groups, and the game object, the players and the ball array are used again at the same addresses (vise.log of
+// 2026-12-10: the second game's first hit read "8 sT", the first game's "8 8T"). In an 8-ball game the 8 must be "on the
+// 8" again (090330 puts the player who cleared his group on it; 08E71C fouls an 8 hit first). The plugin remembers the cell
+// it wrote and puts "on the 8" back (compare-and-swap from solids) when the 9-ball game is left and at the hits of an 8-ball
+// game.
+inline bool isGroup8Write(const Write& w) {
+    return w.width == 4 && w.was == static_cast<uint32_t>(kOnThe8) && w.now == static_cast<uint32_t>(kSolids);
+}
+inline bool planRestore8(const View& v, uint64_t wroteAt, Write& out) {
+    if (!wroteAt || v.entry(8) + kEntryGroup != wroteAt || v.ball[8].group != kSolids) return false;
+    out = Write{wroteAt, 4, static_cast<uint32_t>(kSolids), static_cast<uint32_t>(kOnThe8), "ball 8 group solids -> on the 8 (8-ball again)"};
+    return true;
+}
+
 // The 9 put back on the table by the plugin: its state "on the table" again (the script set it down or off the
 // table), so the script sees it when it places the cue ball, rests the balls and pots it again. false: nothing.
 inline bool planRespot(const View& v, int slot, Write& out) {
@@ -330,10 +345,11 @@ inline uint32_t verdictFlags(uint32_t flags, const Ruling& r) {
     return flags;
 }
 // ... while the balls still move (rules.hpp motionBits).
-inline uint32_t motionFlags(uint32_t flags, const Ruling& r, bool nearRest) {
+inline uint32_t motionFlags(uint32_t flags, const Ruling& r, bool nearRest, bool aiShot = false, bool aiEnding = false) {
     flags &= ~(kFoul | kLegalPot);
-    MotionBits m = motionBits(r, nearRest);
+    MotionBits m = motionBits(r, nearRest, aiShot, aiEnding);
     if (m.foul) return flags | kFoul;
+    if (m.held) return flags;
     if (m.keep || (r.valid && r.win)) return flags | kLegalPot;
     return flags;
 }

@@ -5,7 +5,26 @@
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
 for game build 1.0.2.1 under LarpCity (Windows).
 
-**Status (1.7.0).** 1.6.x never wrote its rules in a game (1.6.0 stood down on the computer's player index,
+**Status (1.7.1).** The first 1.7.0 game (details in `docs\game-notes.md`, "1.7.1"):
+
+- **The computer's aim simulates the shot.** Ball motion fitted to the logged shot records (sliding and
+  rolling friction, cushions, ball-ball contacts, pocket mouths); the computer plays the lowest power that
+  pots, and turns down any plan whose cue ball the model sends into a pocket (1.7.0 scratched twice at the
+  4.2 power cap). Kicks are aimed by the simulated path (1.7.0's mirror missed by ~9 cm: a sliding ball
+  comes off a cushion narrower than it went in).
+- **The computer's fouls** are written when its shot is about to end (19382B hands you the ball early
+  when bit 5 is set 3.5 s into its shot), still while the balls move (the script rules in the frame they
+  stop). A scratch counts once the cue ball's pocket event happened. A provisional foul, once written,
+  stays (1.7.0 flickered).
+- **The win on the 9** waits until the cue ball can no longer follow it in; a foul that undoes the win
+  clears game over first. A 9 that drops after the script ruled is spotted, the turn as the script gave it.
+- **The 8's group** ("solids" in 9-ball) is put back to "on the 8" when the game is left and at the hits of
+  an 8-ball game (it leaked into the next game). `rules: bih:` no longer logs the struck cue ball.
+- `menu_seconds` defaults to 10.
+
+Built and tested offline (624 checks); not seen in the game yet.
+
+**1.7.0.** 1.6.x never wrote its rules in a game (1.6.0 stood down on the computer's player index,
 fixed in 1.6.1). A review of the pool program against the 1.6 design found that its writes would not have
 been enough; 1.7.0 fixes each point, read from the bytecode (details and evidence in `docs\game-notes.md`,
 "1.7.0"):
@@ -34,7 +53,7 @@ been enough; 1.7.0 fixes each point, read from the bytecode (details and evidenc
   `LATE`, `ai-bih` lines (see `docs\game-notes.md`), every write and every failed compare-and-swap with
   the value found. 18 code windows are checked byte for byte before any write.
 
-Built and tested offline (529 checks); not seen in the game yet.
+Built and tested offline (529 checks).
 
 1.6.0: the 1.5.1 trap dumped the pool program (`0x9EDAAB12`) and watched its state in an
 8-ball and a 9-ball game; with its bytecode decoded, the script's rule variables are mapped (the map is in
@@ -120,18 +139,21 @@ With `rules = 0`, turns, groups and the end of the game are the game's 8-ball on
   checks whether its line hits the lowest ball first. If not, it puts the cue ball back where it
   stood and plays its own shot at the lowest ball with the game's `MISC::_HIT_POOL_CUE_BALL`, the first
   of these that works (`src\aim.hpp`):
-  1. a pot: a ghost-ball shot at the best pocket, both paths clear;
+  1. a pot: a ghost-ball shot at the best pocket, both paths clear, played at the lowest power at which
+     the simulated shot pots the ball and the cue ball stays up (also at 10% less and more power);
   2. a straight hit: a line on which the lowest ball is the first ball met, at least 0.6 degrees wide
      (a full hit if the line is clear, else the middle of the widest partial window);
-  3. a one-cushion kick: the ball mirrored across a cushion, the cue ball sent at the mirror point, the
-     path cue ball -> cushion -> ball clear of the other balls and the cushion point not in a pocket's
-     mouth, and the same result within 0.2 degrees either side;
+  3. a one-cushion kick: around the mirror point, the middle of the widest run of headings whose simulated
+     path reaches the ball first (at least 1 degree either side), cue ball up;
   4. a two-cushion kick, the same with the ball mirrored twice;
   5. of every heading that reaches the ball first (straight, one or two cushions) the middle of the
      widest run;
   6. last resort: a soft hit straight at the ball although a ball is in the way (`LAST RESORT` in the log).
 
-  Power grows with the length of the path (kicks harder, the last resort soft). You may see the cue ball
+  The simulation (1.7.1) is fitted to the logged shots: 1.255 m/s per unit of power, sliding 3.0 m/s²,
+  rolling 0.107 m/s² + 0.172/s, cushions keep 0.897 of the speed across and 0.745 along, balls 0.952
+  (about 0.11 m rms over 119 logged positions). Hits and kicks use the lowest power that still reaches
+  the ball and a cushion. You may see the cue ball
   jump back a few centimetres as it starts. `ai:` lines in `vise.log` say which kind of shot it played.
 
 ## Controls
@@ -151,7 +173,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 2. Copy `NineBall.asi` and `NineBall.ini` (from `bin` after building) into VISE's `plugins\` folder.
 3. Copy `scripts\nineball_hud.luau` into VISE's `scripts\` folder (beside `plugins\`; VISE loads the
    scripts there by itself). It shows the shot calls on screen; without it, use `hud_style = hint`.
-4. Start the game. `vise.log` shows `NineBall: 1.7.0 loaded: ...`, `NineBall: hud luau: mailbox at ...`
+4. Start the game. `vise.log` shows `NineBall: 1.7.1 loaded: ...`, `NineBall: hud luau: mailbox at ...`
    and `nineball_hud: NineBall's mailbox found at ...` once both are in.
 
 ## Settings (`NineBall.ini`)
@@ -160,7 +182,7 @@ Bluetooth) is read from its own reports and an Xbox pad through XInput. R3 and B
 |---|---|---|---|
 | `game` | `mode` | `choose` | `choose` = 8-ball unless you pick 9-ball, `8` = always 8-ball, `9` = always 9-ball |
 | `game` | `picker` | `menu` | `menu` = the game's list menu, `dpad` = D-pad right/left with no list |
-| `game` | `menu_seconds` | `6` | How long the list stays open if you do nothing (2 to 20) |
+| `game` | `menu_seconds` | `10` | How long the list stays open if you do nothing (2 to 20) |
 | `game` | `key_8ball`, `key_9ball` | `0x38`, `0x39` | Keys that choose (virtual-key codes), `0` = none |
 | `game` | `table_distance` | `4.0` | A pool game is yours when its table is within this many metres |
 | `nineball` | `random_rack` | `1` | `0` = the balls 2 to 8 always in the same places |
@@ -224,9 +246,8 @@ What the 1.2.1 recording showed the game doing (details in `docs\game-notes.md`)
   `hud_style = bottom` (1.3) was not readable in the game.
 - **`ai_nine`** acts inside the game's own call with `ai_intercept` (1.5.0); when that leaves the call
   alone (the table moved since the plan, a check failed) it acts one tick after the computer's hit (the
-  game's script hits, the simulation moves the ball, then the plugin sees it). Its aim does not use spin or position play. Kicks assume the cue ball
-  leaves a cushion at the angle it came in (no spin, no loss), with cushion lines measured from the
-  1.3.0 shot records; the power is a guess from the path length. A partial hit or a kick that reaches
+  game's script hits, the simulation moves the ball, then the plugin sees it). Its aim strikes the cue ball's centre and does not play position;
+  the shot simulation (1.7.1) is a fit, about 0.1 m off after several cushions. A partial hit or a kick that reaches
   the right ball can still be a 9-ball foul (no cushion after the contact).
 - **Whose shot** is read from the game's "cue active" byte; if a turn of yours ever passes without it,
   that shot would be taken for the computer's (the log says which it took each shot to be).

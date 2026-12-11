@@ -266,10 +266,15 @@ inline bool nearPocket(float x, float y, float within = 0.15f) {
 }
 // The table as the motion verdict sees it: a ball off the bed with no pocket yet but near a pocket still counts as
 // on the bed (neither down nor jumped) until the game gives it a pocket or it is clear of the pockets.
+// 1.7.1: a ball still on the bed with a pocket index but no pocket event in the shot record is not down yet either (the
+// game gave it a pocket before it dropped): a scratch is written only once the cue ball's pocket event has happened or it
+// has left the bed (shot 9 of 1.7.0: bit 5 at +3969 ms, the cue ball off the bed at +4172).
 inline TableState motionTable(const TableState& after, const XY* pos, const ShotFacts& f) {
     TableState t = after;
-    for (int i = 0; i < kBalls; i++)
+    for (int i = 0; i < kBalls; i++) {
         if (!t.on[i] && t.pocket[i] < 0 && !f.pocketEv[i] && nearPocket(pos[i].x, pos[i].y)) t.on[i] = true;
+        if (t.on[i] && t.pocket[i] >= 0 && !f.pocketEv[i]) t.pocket[i] = -1;
+    }
     return t;
 }
 
@@ -278,15 +283,62 @@ inline TableState motionTable(const TableState& after, const XY* pos, const Shot
 // ball early) and rules in the very frame they stop. So a foul that the rest of the shot can still undo (nothing
 // hit yet, no cushion yet, a break that is not yet legal) is written only once the balls are about to stop
 // (nearRest); a foul that cannot be undone is written at once.
+//
+// 1.7.1, the computer's shots: 19382B (code+0x193AB4..193B24) calls F124075(you, 1) when bit 27 is set, the shot timer
+// at +0x210 is past 3500 ms, the shooter is not the player and bit 5 is set: you get the ball while the balls still roll
+// (shots 7 and 9 of 1.7.0). Bit 5 cannot wait for the rest either: 193BE9 clears bit 27 and rules (19C518 -> 1787F5 ->
+// 1775F9) in the same call unless the script's messages are pending, so a foul the script does not see itself (the
+// wrong ball first, no cushion) would be lost (shots 8 and 10 of 1.7.0 were ruled "before the first tick after the
+// rest"). So on the computer's shots a foul is written only when the shot is about to end: the balls practically
+// stopped (aiStop: the largest speed under kAiStopSpeed, latched), or the shot will be over before the 3.5 s
+// (aiShort). The keep bit waits with it (a foul known but not yet written keeps neither bit).
 struct MotionBits {
     bool foul = false, keep = false;
+    bool held = false;  // a foul the ruling has, not written yet (the computer's shot, not about to end)
 };
-inline MotionBits motionBits(const Ruling& r, bool nearRest) {
+inline constexpr float kAiStopSpeed = 0.02f;    // m/s: a few ticks before the script's own rest (0.005)
+inline constexpr float kAiHandMs = 3500.0f;     // 19382B's limit
+inline constexpr float kAiHandMarginMs = 600.0f;
+inline constexpr float kRestDecelMin = 0.09f;   // m/s^2: the slowest a rolling ball slows (aim.hpp fit: 0.107 + drag)
+// The shot will be over (the largest speed run down at the slowest deceleration) well before 19382B's 3.5 s.
+inline bool aiShortShot(float msSinceHit, float largestSpeed) {
+    return msSinceHit + 1000.0f * largestSpeed / kRestDecelMin < kAiHandMs - kAiHandMarginMs;
+}
+inline MotionBits motionBits(const Ruling& r, bool nearRest, bool aiShot = false, bool aiEnding = false) {
     MotionBits m;
     if (!r.valid) return m;
-    m.foul = r.finalFoul() || (nearRest && r.provisionalFoul());
+    bool foul = r.finalFoul() || (nearRest && r.provisionalFoul());
+    if (foul && aiShot && !aiEnding) {
+        m.held = true;
+        return m;
+    }
+    m.foul = foul;
     m.keep = !m.foul && r.nPocketed > 0;
     return m;
+}
+
+// The 9 is down on a legal shot: whether the win may be written yet (1.7.1). A cue ball still rolling may follow it
+// into a pocket; the script then rests within a tick of the drop (19C9D8 sets the cue ball "down") and 19B8E9 runs
+// 19AB16 with bit 5 set and game over still 1: the other player wins outright. The win is written once the cue ball
+// cannot reach a pocket any more: off the bed (a scratch: no win anyway), stopping distance v^2 / (2 kRestDecelMin)
+// short of the nearest pocket (less 0.10 m), or practically stopped.
+inline bool cueSettled(XY cue, XY vel, bool cueOn) {
+    if (!cueOn) return true;
+    float v2 = vel.x * vel.x + vel.y * vel.y;
+    if (v2 < 0.03f * 0.03f) return true;
+    float best = 1e9f;
+    for (const XY& p : kPocket) {
+        float d = std::sqrt((cue.x - p.x) * (cue.x - p.x) + (cue.y - p.y) * (cue.y - p.y));
+        if (d < best) best = d;
+    }
+    return v2 / (2.0f * kRestDecelMin) < best - 0.10f;
+}
+
+// The 9 went down after the pool script had ruled the shot (a rolling ball the script does not wait for: the 8, kept
+// "down" all game): no game over was written, the script has passed or kept the turn. 1.7.1: the 9 is spotted and the
+// turn stays as the script gave it (the plugin must not call it a win the game never ends).
+inline bool lateNine(const Ruling& r, bool scriptRuled, bool scriptOver) {
+    return r.valid && r.win && scriptRuled && !scriptOver;
 }
 
 // Where a ball goes back on the table: the foot spot, or if a ball is in the way, the nearest free
@@ -344,6 +396,13 @@ inline bool cueSpotFree(const XY* others, int n, const XY& spot) {
 // The takeover keeps the 8 "down" in the script's ball table all game, so the game's own ball-in-hand placement
 // (16BDA8) and its computer's placement do not avoid it. The plugin moves the cue ball off it.
 inline constexpr float kCueMaxX = 0.570f, kCueMaxY = 1.185f;  // inside the cushion lines (aim.hpp 0.578 / 1.193)
+
+// "rules: bih:" is not logged within this long of a hit (1.7.1): the struck cue ball jumps more than 2 cm a tick before
+// the script sets bit 27.
+inline constexpr unsigned kBihQuietMs = 1000;
+inline bool bihLogAllowed(bool inMotion, unsigned long long msSinceHit, bool hitSeen) {
+    return !inMotion && (!hitSeen || msSinceHit >= kBihQuietMs);
+}
 
 // The first ball (index into others) the cue ball at `cue` overlaps, or -1.
 inline int cueOverlap(const XY* others, int n, const XY& cue) {

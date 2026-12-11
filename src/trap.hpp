@@ -351,6 +351,7 @@ struct RulesRec {
     const char* why;       // why not
     char detail[160];
     uint64_t self, game, code;
+    bool eight;            // 1.7.1: a hit in a game that is not a 9-ball game (only the ball 8 group put back)
     nb::take::View v;      // the objects as read before the writes (1.7.0: logged at the hit)
     int nWrites;
     nb::take::Write writes[nb::take::kMaxBaseWrites];
@@ -360,6 +361,7 @@ struct RulesRec {
 constexpr int kRulesRing = 16;
 bool g_rulesOn;                 // the ini: [rules] rules = 1
 volatile LONG g_rulesNine;      // the tick: this is a 9-ball game the takeover may act in
+volatile uint64_t g_rules8Group; // 1.7.1: the ball 8 group cell this session set "solids" (0 none, or put back)
 uint64_t g_rulesCodeOk;         // the code start whose signatures matched (0 none yet)
 uint64_t g_rulesCodeBad;        // ... or did not
 int g_rulesBadSig = -1;
@@ -405,8 +407,9 @@ int rulesCode(uint64_t code) {
     return bad;
 }
 
-void rulesAtHit(const RunInfo& ri) {
+void rulesAtHit(const RunInfo& ri, bool nine) {
     RulesRec r{};
+    r.eight = !nine;
     r.ms = GetTickCount64();
     r.self = ri.self;
     r.code = ri.code;
@@ -424,7 +427,12 @@ void rulesAtHit(const RunInfo& ri) {
     if (!r.why) r.why = nb::take::readView(g_vrdFn, ri.self, v, r.detail, sizeof(r.detail));
     r.game = v.game;
     r.ok = r.why == nullptr;
-    if (r.ok) {
+    if (r.ok && !nine) {
+        if (nb::take::planRestore8(v, g_rules8Group, r.writes[0])) {
+            r.nWrites = 1;
+            r.done[0] = rulesPut(r.writes[0].addr, r.writes[0].width, r.writes[0].was, r.writes[0].now, &r.found[0]);
+        }
+    } else if (r.ok) {
         r.nWrites = nb::take::planBase(v, r.writes, nb::take::kMaxBaseWrites);
         for (int i = 0; i < r.nWrites; i++)
             r.done[i] = rulesPut(r.writes[i].addr, r.writes[i].width, r.writes[i].was, r.writes[i].now, &r.found[i]);
@@ -481,7 +489,7 @@ LONG CALLBACK onException(EXCEPTION_POINTERS* ep) {
         ev.seq = e + 1;
     }
     if (slot == 0 && g_icOn) intercept(ri, nc);  // after the event: the event keeps the script's own arguments
-    if (slot == 0 && g_rulesOn && g_rulesNine) rulesAtHit(ri);
+    if (slot == 0 && g_rulesOn) rulesAtHit(ri, g_rulesNine != 0);
     if (!g_resOn) return EXCEPTION_CONTINUE_EXECUTION;
     uint64_t caller = 0;
     vrd(c->Rsp, &caller, 8);

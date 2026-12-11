@@ -13,6 +13,8 @@
 
 using namespace nb;
 
+#include "fit_data.inc"
+
 static int g_fail = 0, g_checks = 0;
 #define CHECK(c)                                                    \
     do {                                                            \
@@ -1112,6 +1114,268 @@ int main() {
         CHECK(in[in.size() - 2].h == 436 && in[in.size() - 2].u16() + 8 == take::kGameTurnTimer && in.back().h == 144);
         CHECK(walkSig(*sigNamed("rest: the wait timer at +0x1E4"), in, at));
         CHECK(in[1].h == 46 && in[1].u32() == 1000 && in[in.size() - 2].h == 436 && in[in.size() - 2].u16() + 8 == take::kGameWaitTimer);
+    }
+
+    // ---- 1.7.1: the fitted ball motion against the logged shots (fit_data.inc) ----
+    {
+        double sum = 0;
+        int n = 0;
+        float g7rest = -1, g12rest = -1, g9first = -1;
+        for (const FitShot& f : kFitShots) {
+            XY balls[kBalls] = {};
+            bool on[kBalls] = {};
+            balls[0] = {f.cx, f.cy};
+            on[0] = true;
+            if (f.target > 0) {
+                balls[f.target] = {f.tx, f.ty};
+                on[f.target] = true;
+            }
+            // the logged strike offsets (the computer's -0.1) are not modelled: the plan always strikes the centre
+            static SimTrack tr;
+            tr = SimTrack{};
+            tr.slot[1] = f.target;
+            simulate(balls, on, f.heading, f.power, kSimFull, 99, &tr);
+            for (int i = 0; i < f.n; i++) {
+                const FitPoint& p = f.pt[i];
+                int k = p.slot == 0 ? 0 : 1;
+                if (tr.n <= 0) continue;
+                int idx = p.frame < 0 ? tr.n - 1 : (p.frame < tr.n ? p.frame : tr.n - 1);
+                XY q = tr.at[k][idx];
+                double d = std::hypot(q.x - p.x, q.y - p.y);
+                sum += d * d < 0.09 ? d * d : 0.09;
+                n++;
+                if (!strcmp(f.name, "g7") && p.frame < 0) g7rest = static_cast<float>(d);
+                if (!strcmp(f.name, "g12") && p.slot == 0 && p.frame < 0) g12rest = static_cast<float>(d);
+                if (!strcmp(f.name, "g9") && p.slot == 0 && p.frame == 6) g9first = static_cast<float>(d);
+            }
+        }
+        double ms = sum / (n ? n : 1);
+        printf("fit: %d points, mean square %.4f (rms %.3f m); shot g7 (5-cushion kick) rest off by %.3f m, g12 rest %.3f m, g9 contact %.3f m\n", n, ms,
+               std::sqrt(ms), g7rest, g12rest, g9first);
+        CHECK(n >= 110);
+        CHECK(ms < 0.014);
+        CHECK(g7rest >= 0 && g7rest < 0.20f);
+        CHECK(g12rest >= 0 && g12rest < 0.10f);
+        CHECK(g9first >= 0 && g9first < 0.03f);
+    }
+    {   // the cushion law: a sliding ball comes off narrower (shot 7 of 1.7.0: in 40.8, out 36.8 degrees)
+        XY balls[kBalls] = {};
+        bool on[kBalls] = {};
+        balls[0] = {-0.387f, 0.483f};
+        on[0] = true;
+        static SimTrack tr;
+        tr = SimTrack{};
+        simulate(balls, on, 40.79f, 3.461f, kSimFull, 99, &tr);
+        // the leg from the first cushion (frame 1) to the second (frame 16): logged (-0.58,+0.31) -> (+0.57,-0.55)
+        XY a = tr.at[0][2], b = tr.at[0][14];
+        float out = std::atan2(std::fabs(b.y - a.y), std::fabs(b.x - a.x)) * 180.0f / kPi;
+        printf("fit: shot 7 kick: off the -x cushion at %.1f degrees from the normal (logged 36.8, in 40.8)\n", out);
+        CHECK(out > 35.5f && out < 38.0f);
+        // two balls: a rolling cue ball bends forward off the tangent line (shot 13 of 1.7.0: off at ~43 degrees)
+        XY b2[kBalls] = {};
+        bool o2[kBalls] = {};
+        b2[0] = {-0.254f, -1.110f};
+        b2[8] = {-0.292f, 0.491f};
+        o2[0] = o2[8] = true;
+        tr = SimTrack{};
+        tr.slot[1] = 8;
+        SimOut so = simulate(b2, o2, -89.69f, 4.2f, kSimFull, 99, &tr);
+        CHECK(so.first == 8);
+        int c = -1;  // the frame of the contact: the 8 starts to move
+        for (int i = 1; i < tr.n && c < 0; i++)
+            if (std::hypot(tr.at[1][i].x - b2[8].x, tr.at[1][i].y - b2[8].y) > 1e-4f) c = i;
+        CHECK(c > 0);
+        if (c > 0 && c + 12 < tr.n) {
+            XY p0 = tr.at[0][c], p1 = tr.at[0][c + 12];
+            float ang = std::atan2(p1.y - p0.y, p1.x - p0.x) * 180.0f / kPi;
+            printf("fit: shot 13: the cue ball leaves the 8 at %.1f degrees (logged ~43; the stun tangent is 24.6)\n", ang);
+            CHECK(ang > 30.0f && ang < 60.0f);
+        }
+    }
+
+    // ---- 1.7.1: the planner on the tables of the computer's shots in the 1.7.0 game ----
+    {
+        int differ = 0;
+        for (const ReplayShot& rs : kReplay170) {
+            XY balls[kBalls] = {};
+            bool on[kBalls] = {};
+            for (int i = 0; i < 10; i++) {
+                balls[i] = rs.pos[i];
+                on[i] = rs.on[i];
+            }
+            int target = rs.lowest;  // slot n is ball n (no swap)
+            SimOut old = simulate(balls, on, rs.heading, rs.power, kSimFull);
+            ShotChoice c = chooseShot(balls, on, target);
+            SimOut now = simulate(balls, on, c.heading, c.power, kSimFull);
+            bool changed = headingGap(c.heading, rs.heading) > 0.5f || std::fabs(c.power - rs.power) > 0.15f;
+            differ += changed;
+            printf("replay shot %2d (the %d): 1.7.0 played heading %8.2f power %.2f -> sim: first %d, cue ball %s%s | 1.7.1: %s heading %8.2f power "
+                   "%.2f margin %.1f -> sim: first %d, the %d %s, cue ball %s at (%+.2f,%+.2f)%s%s; %d pot(s) turned down for the cue ball\n",
+                   rs.shot, rs.lowest, rs.heading, rs.power, old.first, old.cueIn ? "IN a pocket" : old.cueNear ? "at a pocket mouth" : "up", rs.cueIn170 ? " (scratched in the game)" : "",
+                   shotKindName(c.kind), c.heading, c.power, c.margin, now.first, target, now.pocketOf[target] >= 0 ? "in" : "not in",
+                   now.cueIn ? "IN a pocket" : "up", now.rest[0].x, now.rest[0].y, c.risky ? ", risky" : "", c.cueNear ? ", near a pocket" : "", c.rejected);
+            CHECK(c.kind != kShotNone);
+            CHECK(!now.cueIn);  // the new plan never sends the cue ball into a pocket in the model
+            if (rs.shot == 13) CHECK(old.cueIn || old.cueNear);  // the model takes the two scratches of 1.7.0 to a pocket's mouth ...
+            if (rs.cueIn170) CHECK(changed && c.power < rs.power - 0.5f);  // ... and plays those shots softer
+            if (c.kind == kShotPot) CHECK(c.power < 4.2f && now.pocketOf[target] == c.pocket);
+            if (c.kind == kShotKick || c.kind == kShotKick2 || c.kind == kShotDirect) CHECK(now.first == target);
+            if (rs.shot == 7) CHECK(old.first != 4);  // the 1.7.0 kick at the 4 misses in the model too (it hit nothing)
+        }
+        printf("replay: the 1.7.1 planner plays %d of the %d logged computer shots differently\n", differ, static_cast<int>(sizeof(kReplay170) / sizeof(kReplay170[0])));
+    }
+    {   // power: the lowest that still pots (a straight pot does not need 4.2)
+        XY balls[kBalls] = {};
+        bool on[kBalls] = {};
+        balls[0] = {0.0f, 0.3f};
+        balls[1] = {0.0f, -0.6f};
+        on[0] = on[1] = true;
+        ShotChoice c = chooseShot(balls, on, 1);
+        CHECK(c.kind == kShotPot);
+        CHECK(c.power < 3.0f);
+        Played lower = play(balls, on, 1, c.heading, c.power - 0.3f, c.pocket);
+        Played at = play(balls, on, 1, c.heading, c.power, c.pocket);
+        CHECK(at.potted && !at.cueIn);
+        CHECK(!lower.potted || lower.cueIn || play(balls, on, 1, c.heading, (c.power - 0.3f) * 0.9f, c.pocket).cueIn ||
+              play(balls, on, 1, c.heading, (c.power - 0.3f) * 1.1f, c.pocket).cueIn);
+        // a straight pot into a corner with the cue ball right behind: the stun/follow carries the cue ball in at high power
+        XY b2[kBalls] = {};
+        bool o2[kBalls] = {};
+        b2[0] = {-0.083f, 0.049f};
+        b2[1] = {0.50f, -1.00f};
+        o2[0] = o2[1] = true;
+        float h = headingFor(b2[1].x - b2[0].x, b2[1].y - b2[0].y);
+        CHECK(simulate(b2, o2, h, 4.2f, kSimFull).cueIn);  // the 1.7.0 power follows it in
+        ShotChoice c2 = chooseShot(b2, o2, 1);
+        CHECK(c2.kind != kShotNone && !simulate(b2, o2, c2.heading, c2.power, kSimFull).cueIn);
+    }
+    {   // the simulation's pockets: a ball sent into a corner goes in, one along a cushion's middle comes back
+        XY balls[kBalls] = {};
+        bool on[kBalls] = {};
+        balls[0] = {0.3f, 0.9f};
+        on[0] = true;
+        SimOut o = simulate(balls, on, headingFor(kPocket[0].x - 0.3f, kPocket[0].y - 0.9f), 2.0f, kSimFull);
+        CHECK(o.cueIn && o.cuePocket == 0);
+        o = simulate(balls, on, headingFor(1.0f, 0.0f), 2.0f, kSimFull);
+        CHECK(!o.cueIn);
+        // into the side pocket straight across
+        balls[0] = {0.0f, 0.0f};
+        o = simulate(balls, on, headingFor(-1.0f, 0.0f), 2.0f, kSimFull);
+        CHECK(o.cueIn && o.cuePocket == 5);
+        CHECK(inMouth(XY{kCushX, 0.05f}, 0, kMouthCorner, kMouthSide) && !inMouth(XY{kCushX, 0.5f}, 0, kMouthCorner, kMouthSide));
+        CHECK(inMouth(XY{0.55f, kCushY}, 2, kMouthCorner, kMouthSide) && !inMouth(XY{0.50f, kCushY}, 2, kMouthCorner, kMouthSide));
+    }
+
+    // ---- 1.7.1: the turn bits on the computer's shots, the win, the late 9, the bih log, the 8's group ----
+    {
+        TableState b = nineBallTable();
+        Shot wrong(60);  // the 3 first: a final foul
+        put(wrong.rec[0][10], 0, kEvBall, 3);
+        Ruling r = rule(plain, b, b, wrong.facts());
+        // your shot: at once, as in 1.7.0
+        CHECK(motionBits(r, false).foul && !motionBits(r, false).held);
+        // the computer's: held while its shot is not about to end, then written
+        MotionBits m = motionBits(r, false, true, false);
+        CHECK(!m.foul && !m.keep && m.held);
+        CHECK(take::motionFlags(0x08000000u | take::kLegalPot, r, false, true, false) == 0x08000000u);  // neither bit while held
+        CHECK(motionBits(r, false, true, true).foul);
+        CHECK(take::motionFlags(0x08000000u, r, false, true, true) == (0x08000000u | take::kFoul));
+        // a provisional foul on the computer's shot: near the rest and about to end
+        Shot none(60);
+        Ruling nh = rule(plain, b, b, none.facts());
+        CHECK(!motionBits(nh, true, true, false).foul && motionBits(nh, true, true, false).held);
+        CHECK(motionBits(nh, true, true, true).foul);
+        CHECK(!motionBits(nh, false, true, true).foul && !motionBits(nh, false, true, true).held);  // not yet a foul at all
+        // a legal pot on the computer's shot keeps the table at once (nothing held)
+        Shot pot(60);
+        put(pot.rec[0][10], 0, kEvBall, 1);
+        put(pot.rec[2][30], 0, kEvPocket, -1);
+        TableState a = b;
+        a.on[2] = false;
+        Ruling pr = rule(plain, b, a, pot.facts());
+        CHECK(motionBits(pr, false, true, false).keep && !motionBits(pr, false, true, false).held);
+        // the shot will be over before 19382B's 3.5 s, or not
+        CHECK(aiShortShot(1000.0f, 0.10f));    // 1.0 s + 1.1 s
+        CHECK(!aiShortShot(1000.0f, 0.30f));   // 1.0 s + 3.3 s
+        CHECK(!aiShortShot(3000.0f, 0.01f));
+        static_assert(kAiStopSpeed < 0.10f && kAiStopSpeed > 0.005f, "a few ticks before the script's rest");
+    }
+    {   // the scratch is not taken from a pocket index alone while the cue ball is still on the bed
+        TableState b = nineBallTable();
+        Shot s(60);
+        put(s.rec[0][10], 0, kEvBall, 1);
+        TableState a = b;
+        a.pocket[0] = 5;  // the game gave it a pocket; no pocket event yet, still on the bed
+        XY pos[kBalls] = {};
+        pos[0] = {-0.68f, -0.01f};
+        ShotFacts f = s.facts();
+        CHECK(!rule(plain, b, motionTable(a, pos, f), f).scratch);
+        CHECK(rule(plain, b, a, f).scratch);  // at the rest the pocket index counts, as before
+        put(s.rec[0][40], 0, kEvPocket, -1);   // the event: now it is a scratch
+        f = s.facts();
+        CHECK(rule(plain, b, motionTable(a, pos, f), f).scratch);
+        TableState off = b;  // off the bed with a pocket index (the record full): a scratch too
+        off.on[0] = false;
+        off.pocket[0] = 5;
+        Shot s2(60);
+        put(s2.rec[0][10], 0, kEvBall, 1);
+        CHECK(rule(plain, b, motionTable(off, pos, s2.facts()), s2.facts()).scratch);
+    }
+    {   // the win waits for the cue ball
+        CHECK(cueSettled(XY{0.0f, 0.0f}, XY{0.0f, 0.0f}, true));
+        CHECK(cueSettled(XY{0.6f, 1.2f}, XY{0.0f, 0.0f}, false));      // off the bed
+        CHECK(!cueSettled(XY{0.4f, 1.0f}, XY{0.5f, 0.5f}, true));      // rolling at a corner
+        CHECK(cueSettled(XY{0.0f, 0.6f}, XY{0.10f, 0.0f}, true));      // slow, far from every pocket
+        CHECK(cueSettled(XY{0.60f, 1.22f}, XY{0.02f, 0.0f}, true));    // practically stopped, even at a pocket
+        CHECK(!cueSettled(XY{0.0f, 0.6f}, XY{1.5f, 0.0f}, true));      // fast
+        // the 9 down after the script ruled: spotted, not a win
+        TableState b = nineBallTable();
+        for (int i = 1; i < 9; i++) b.on[i] = false;
+        Shot s(60);
+        put(s.rec[0][10], 0, kEvBall, 9);
+        put(s.rec[9][50], 0, kEvPocket, -1);
+        TableState a = b;
+        a.on[9] = false;
+        Ruling r = rule(plain, b, a, s.facts());
+        CHECK(r.win);
+        CHECK(lateNine(r, true, false) && !lateNine(r, true, true) && !lateNine(r, false, false));
+        Ruling foul = r;
+        foul.win = false;
+        CHECK(!lateNine(foul, true, false));
+        // planEnd: the undo restores the old winner
+        take::EndWrite e = take::planEnd(foul, true, 1, 255, 255, -1);
+        CHECK(e.write && e.over == 0 && e.winner == -1);
+    }
+    {   // the bih log line: not in the first second after a hit, not in motion
+        CHECK(!bihLogAllowed(false, 200, true));
+        CHECK(bihLogAllowed(false, 1500, true));
+        CHECK(bihLogAllowed(false, 0, false));
+        CHECK(!bihLogAllowed(true, 5000, true));
+    }
+    {   // the ball 8 group: remembered when written, put back for 8-ball
+        FakeGame g;
+        take::View v;
+        CHECK(g.view(v) == nullptr);
+        take::Write w[take::kMaxBaseWrites];
+        int n = take::planBase(v, w, take::kMaxBaseWrites);
+        uint64_t wrote = 0;
+        for (int i = 0; i < n; i++) {
+            if (take::isGroup8Write(w[i])) wrote = w[i].addr;
+            g.mem.apply(w[i]);
+        }
+        CHECK(wrote == g.entry(8) + take::kEntryGroup);
+        CHECK(g.view(v) == nullptr && v.ball[8].group == take::kSolids);
+        take::Write back;
+        CHECK(take::planRestore8(v, wrote, back));
+        CHECK(back.was == static_cast<uint32_t>(take::kSolids) && back.now == static_cast<uint32_t>(take::kOnThe8) && back.addr == wrote);
+        g.mem.apply(back);
+        CHECK(g.view(v) == nullptr && v.ball[8].group == take::kOnThe8);
+        CHECK(!take::planRestore8(v, wrote, back));               // already "on the 8"
+        CHECK(!take::planRestore8(v, 0, back));                   // nothing written in this session
+        CHECK(!take::planRestore8(v, wrote + 0x20, back));        // another cell
+        // the players' group writes are not taken for the 8's
+        for (int i = 0; i < n; i++)
+            if (w[i].addr != wrote) CHECK(!take::isGroup8Write(w[i]));
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);

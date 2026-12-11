@@ -495,6 +495,55 @@ group o/s/t/8/c, state T/D/X), `rules: fact:` (a ball into a pocket or off the b
 the script ruled), `rules: rest: closed` (how, with the bits it had), `rules: LATE`, `rules: bih:`,
 `rules: nudge`, `rules: ai-bih`, and every failed compare-and-swap with the value found.
 
+### 1.7.1: the first 1.7.0 game
+
+One 9-ball game with 1.7.0 (14 shots) and the session log after it; an adversarial review of the fixes.
+
+- **The computer scratched twice** (shots 9 and 13), both at the 4.2 power cap (1.7.0's power was
+  `1.2 * length / max(cos cut, 0.3)`: a 67 degree cut pins it). 1.7.1 simulates each candidate shot: the
+  ball motion fitted (scipy, least squares on 154 logged positions of 23 clean shots of the 1.5.1 and 1.7.0
+  sessions): 1.255 m/s per power; sliding 3.0 m/s² until rolling (5/7 of the stun speed kept along the
+  spin); rolling 0.107 m/s² + 0.172/s × speed; cushions: speed across ×0.897, along ×0.745 (the fit 0.713;
+  0.745 matches both logged kicks), spin across ×0.03; balls: restitution 0.952. Pocket mouths from the
+  logged cushion contacts: corner 0.045 m, side 0.075 m along the cushion lines. Check in the tests:
+  0.114 m rms over 119 points (the stored subset), the 5-cushion kick of shot 7 stops 0.16 m off; shot 13's
+  rolling cue ball leaves the 8 at 43.7 degrees (logged ~43; the stun tangent line 24.6). A pot is played
+  at the lowest power (0.1 steps) at which it pots and the cue ball stays up at 0.9×, 1× and 1.1×; pots
+  that pot only with a scratch are turned down (`N pot(s) turned down` in the plan line).
+- **Replay of the 8 computer shots of the 1.7.0 game** (tests, `tests\fit_data.inc`): all 8 planned
+  differently, mostly far softer (pots 1.5-1.8 for shots 2, 6, 11, 12, 13; 3.4 for shot 9 against 4.2).
+  The model puts 1.7.0's shot 13 cue ball at a pocket mouth; it does not reproduce shot 9's side-pocket
+  scratch (the shot was played with offset -0.1 that the model does not use); the new plans keep the
+  cue ball up in the model. Shot 7's kick (40.79, hit nothing) misses the 4 in the model too; the new
+  kick is 43.97 at 3.2, margin 2.9 degrees. Shot 3's kick (hit the 4 first in the model) becomes a kick
+  that reaches the 2.
+- **Kicks**: tan(out) ≈ 0.87 tan(in) (shot 3: 19.2 -> 16.9; shot 7: 40.8 -> 36.8); the model gives 36.7
+  for shot 7. 1.7.0's 0.2 degree margin was far below the ~4 degree error; 1.7.1 wants 1 degree either
+  side in the simulated sweep.
+- **Fix 3 as first specified (hold bit 5 to the rest) was dropped** (review item 1, verified): 19C518
+  rules in the frame bit 27 clears unless messages are pending (shots 8 and 10 were ruled "before the first
+  tick after the rest"), so a foul the script cannot see (the wrong ball first, no cushion) would be lost.
+  1.7.1 holds the computer's fouls while its shot is not about to end, and writes them once the largest
+  speed is under 0.02 m/s (latched) or the shot will end before 3.5 s at the slowest deceleration
+  (0.09 m/s²) with 0.6 s to spare. `rules: ai-hold:` logs a held foul. The keep bit waits with it.
+- **Scratch only from a pocket event** (both sides): a cue ball still on the bed with a pocket index and
+  no pocket event is not down yet (motion only; at rest the index counts as before).
+- **The 8's group leaked** (review item 2, verified in the session log: the second game's first hit read
+  "8 sT"; flags 0x20828800, bit 29 kept). The cell written is remembered; at leaving a game and at each
+  hit of an 8-ball game it is put back "on the 8" (compare-and-swap from "solids" only). The 8-ball hit
+  logs the 16 ball entries once, bit 29 is logged at each hit.
+- **The win** (review item 3): written only once the cue ball cannot reach a pocket (off the bed,
+  v²/(2·0.09) < distance to the nearest pocket − 0.10 m, or under 0.03 m/s); a foul that undoes it writes
+  game over 0 first, then the winner, then bit 5. The "script stopped the shot" line logs 9 down, the cue
+  ball's pocket event, game over, bits 5/6 and slot 8's position and speed.
+- **A late 9** (item 4): the 9 down after the script ruled with no game over: spotted, the turn stays.
+- **Provisional fouls** (item 5): "about to stop" is latched per shot; a withdrawn bit 5 is logged.
+- **`rules: bih:`** (item 7): not logged in the first second after a hit; the nudge is unchanged.
+
+New log lines: `rules: ai-hold:`, `the computer's shot is about to end`, `bit 5 withdrawn`, `the win waits
+until the cue ball`, `rules: LATE 9`, `rules: 8-ball game: at the hit`, `... ball 8 group solids -> on the 8`,
+and the plan line's margin, cue ball rest, risky / near a pocket and turned-down pots.
+
 ## Not known
 
 - Whether the 1.7.0 takeover holds in the game in every case (see the two sections above); the speed
