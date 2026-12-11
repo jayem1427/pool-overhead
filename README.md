@@ -19,7 +19,17 @@ Pool+ 3.0 joins two plugins that were separate before: **PoolOverhead** (2.1, th
 
 It's built against VISE 0.3.2 (ABI 1.1) for game build 1.0.2.1 under LarpCity (Windows). The camera was
 played on LarpCity v1.3.0 with a DualSense over Bluetooth; 9-ball 1.7.1 played a whole game correctly in
-the game, and 1.8.0's additions (difficulty, ball highlight) are built and tested offline.
+the game, and Pool+ 3.0.0 (with the difficulty and the ball highlight) played a full 9-ball game with every
+shot ruled correctly.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![The overhead camera in a 9-ball game: only the balls 1 to 9 are on the table](docs/screenshots/overhead.jpg) | ![Lining up the 9 from overhead](docs/screenshots/overhead-9.jpg) |
+| **Overhead camera** (R3), in a 9-ball game: only the balls 1 to 9 are on the table. | Lining up the 9 from above. |
+| ![A 9-ball shot call: "You: legal, 2 down, shoots again. On: 3."](docs/screenshots/shot-call.jpg) | ![The win on the 9: "The 9 is down on a legal shot: you win the rack."](docs/screenshots/win.jpg) |
+| **Shot calls** after every shot: who shot, what went down, and which ball is on next. | **The win on the 9.** The game's own end screen pays out. |
 
 ## Install
 
