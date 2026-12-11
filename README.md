@@ -24,9 +24,9 @@ shot ruled correctly.
 
 ## Screenshots
 
-![The 9-ball rack: the balls 1 to 9 in a diamond, the 1 at the front](docs/screenshots/rack.jpg)
+![The 9-ball rack from the overhead camera: the balls 1 to 9 in a diamond, the 1 at the front and the 9 in the middle](docs/screenshots/rack.jpg)
 
-**The 9-ball rack:** the balls 1 to 9 in a diamond, the 1 at the front, ready for the break.
+**The 9-ball rack**, from the overhead camera: the balls 1 to 9 in a diamond, the 1 at the front and the 9 in the middle, ready for the break.
 
 | | |
 |---|---|
