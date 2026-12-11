@@ -12,14 +12,14 @@ Two things for the pool (billiards) minigame, in one [VISE](https://github.com/l
   racked in a diamond, every shot is called by the WPA 9-ball rules, the game's own pool script is made to
   play by them (turns, fouls, ball in hand, the win on the 9), and the computer opponent plays the lowest
   ball at a **difficulty** you choose. On your turn a light briefly **highlights the ball to hit**. The
-  difficulty, the highlight and the on-screen shot calls are on a **Pool+ page in vise-menu**.
+  difficulty, the highlight and the on-screen shot calls are set in `PoolPlus.ini`.
 
 Pool+ 3.0 joins two plugins that were separate before: **PoolOverhead** (2.1, the camera) and **NineBall**
 (1.8.0, 9-ball). Each feature works exactly as it did in its own plugin and can be switched off on its own.
 
 It's built against VISE 0.3.2 (ABI 1.1) for game build 1.0.2.1 under LarpCity (Windows). The camera was
 played on LarpCity v1.3.0 with a DualSense over Bluetooth; 9-ball 1.7.1 played a whole game correctly in
-the game, and 1.8.0's additions (difficulty, ball highlight, vise-menu page) are built and tested offline.
+the game, and 1.8.0's additions (difficulty, ball highlight) are built and tested offline.
 
 ## Install
 
@@ -27,12 +27,11 @@ the game, and 1.8.0's additions (difficulty, ball highlight, vise-menu page) are
    or let [Ignition](https://github.com/zro-zro-zro-zro/Ignition)'s Mods tab do it.
 2. From the zip, put `plugins\PoolPlus.asi` and `plugins\PoolPlus.ini` in VISE's `plugins\` folder, and
    `scripts\poolplus_hud.luau` in VISE's `scripts\` folder (beside `plugins\`; VISE loads the scripts there
-   by itself). The script shows the 9-ball shot calls as the game's notices and adds the Pool+ page to
-   vise-menu; without it, set `hud_style = hint` and change the difficulty in `PoolPlus.ini`.
+   by itself). The script shows the 9-ball shot calls as the game's notices; without it, set
+   `hud_style = hint`.
 3. Start the game. `vise.log` shows `Pool+ 3.0.0 loaded: camera on, 9-ball on`, then a `Pool+ camera:` and
-   a `Pool+ 9-ball:` line, and `poolplus_hud: Pool+'s mailbox found at ...` and
-   `poolplus_hud: Pool+ page added to vise-menu` once the script is in. If vise-menu does not list the
-   page, use its *Refresh Script Menus* item.
+   a `Pool+ 9-ball:` line, and `poolplus_hud: Pool+'s mailbox found at ...` once
+   the script is in.
 
 ## Upgrading from PoolOverhead or NineBall
 
@@ -42,7 +41,7 @@ Remove the old plugins: Pool+ replaces both.
 |---|---|
 | `003-PoolOverhead.asi` (Ignition's name) or `PoolOverhead.asi` | `plugins\` (or uninstall *PoolOverhead* in Ignition's Mods tab) |
 | `NineBall.asi` | `plugins\` |
-| `nineball_hud.luau` | `scripts\` (it would add an empty *NineBall* page to vise-menu) |
+| `nineball_hud.luau` | `scripts\` |
 | `PoolOverhead.ini`, `NineBall.ini` | `plugins\`, once Pool+ has its own settings (they do no harm) |
 
 - **Two copies never run.** If `NineBall.asi` or `PoolOverhead.asi` (also as `NNN-PoolOverhead.asi`) is
@@ -53,8 +52,8 @@ Remove the old plugins: Pool+ replaces both.
   on top, and logs each value it carried over (`Pool+: settings:` lines). The old files are left alone. To
   use this, install only `PoolPlus.asi` (and the script) first; an installer that also copies the zip's
   `PoolPlus.ini` brings the defaults instead.
-- vise-menu's page is now *Pool+* (it was *NineBall (9-ball)*); its saved values move to
-  `scripts\.data\poolplus_hud.json`.
+- NineBall 1.8.0's vise-menu page is gone (F4 is taken by other mods): difficulty, the ball highlight and
+  the shot calls are set in `PoolPlus.ini` only.
 
 ## The camera
 
@@ -106,9 +105,8 @@ Remove the old plugins: Pool+ replaces both.
   78% and 0.2%; at 100, all of them. Each shot's error is an `ai: skill` line.
 - **The ball to hit** (`ball_marker`): on your turn a warm light pulses over the lowest ball for
   `marker_seconds` when your turn starts and when that ball changes. Never on the computer's turn.
-- **vise-menu** (F4 / Insert, *Extensions & Custom Menus*, *Pool+*): *Harder (+5)*, *Easier (-5)*, the
-  difficulty row (press for 35 again), the ball highlight and the shot calls on or off. Applied at once and
-  saved to `PoolPlus.ini`.
+- **Changing them:** edit `PoolPlus.ini` (`[ai] difficulty`, `[nineball] ball_marker`, `hud`) with the game
+  closed; it is read at the next start.
 
 The details (the takeover's cells, the simulation's fit, research mode, the version history) are in
 [docs/nineball.md](docs/nineball.md) and [docs/game-notes.md](docs/game-notes.md).
@@ -155,7 +153,7 @@ Read when the game starts. Pool+'s copy of the file has comments on every key.
 | `game` | `table_distance` | `4.0` | A pool game is yours when its table is within this many metres |
 | `nineball` | `random_rack` | `1` | `0` = the balls 2 to 8 always in the same places |
 | `nineball` | `swap_8_and_9` | `0` | Workaround: the black 8-ball plays the 9, the striped 9 plays the 8 (turns the takeover off) |
-| `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only (also in vise-menu) |
+| `nineball` | `hud` | `1` | `0` = no shot calls on screen, `vise.log` only |
 | `nineball` | `hud_style` | `luau` | `luau` = the game's notices through `poolplus_hud.luau`; `hint` = the game's hint box; `bottom`, `prompt` = older try-outs; `log` = `vise.log` only |
 | `nineball` | `hud_kind` | `toast` | With `luau`: `tip`, `toast`, `banner`, `big`, `card`, or `cycle` |
 | `nineball` | `hud_seconds` | `3.5` | How long a call stays on screen (1.5 to 8) |
@@ -163,9 +161,9 @@ Read when the game starts. Pool+'s copy of the file has comments on every key.
 | `nineball` | `ai_nine` | `1` | The computer opponent aims at the lowest ball |
 | `nineball` | `ai_intercept` | `1` | With `ai_nine`: replace the computer's shot inside the game's own call; `0` = replay it one tick later |
 | `nineball` | `rest_ms` | `800` | A shot is over when nothing has moved for this long |
-| `nineball` | `ball_marker` | `1` | On your turn a light pulses over the ball to hit (also in vise-menu) |
+| `nineball` | `ball_marker` | `1` | On your turn a light pulses over the ball to hit |
 | `nineball` | `marker_seconds` | `3` | How long it pulses (1 to 10) |
-| `ai` | `difficulty` | `35` | How well the computer plays, 0 (a beginner) to 100 (near perfect); also in vise-menu |
+| `ai` | `difficulty` | `35` | How well the computer plays, 0 (a beginner) to 100 (near perfect) |
 | `ai` | `seed` | `0` | The seed of the computer's errors; `0` = new each session (logged), else replayable |
 | `rules` | `rules` | `1` | The rules takeover (above); `0` = the plugin calls 9-ball while the script rules 8-ball |
 | `research` | `research`, `dumps`, `probe_cells`, `full_heap_every_snapshot`, `trap` | `0`, ... | Research mode, read-only logging and files (see [docs/nineball.md](docs/nineball.md#research-mode)) |
@@ -183,11 +181,7 @@ The camera:
 9-ball:
 
 - **Not seen in the game yet:** the difficulty, the ball highlight (it uses
-  `GRAPHICS::DRAW_LIGHT_WITH_RANGE`; if that fails three times in a row it switches itself off) and the
-  vise-menu page.
-- **No slider in vise-menu.** Its extension items are buttons and on/off switches only, so the difficulty
-  is set in steps of 5. The page saves to the script's own storage and the plugin applies it within a
-  second.
+  `GRAPHICS::DRAW_LIGHT_WITH_RANGE`; if that fails three times in a row it switches itself off).
 - **A refused notice** (the game refuses them while its camera shows the computer's shot) is shown a few
   seconds late, or, if the game keeps refusing for 6 s or a newer call comes, not at all (it is in
   `vise.log`).
@@ -237,7 +231,7 @@ Made by jayem1427.
   2.1 (any pool-table-shaped table, centred on the measured table, `flip`).
 - **NineBall** 1.0.0 to 1.8.0: the 8-ball / 9-ball choice and the 9-ball rack and referee, the computer
   opponent, the research and trap modes that decoded the pool script, the rules takeover, the simulated
-  aim, difficulty and the vise-menu page. Its version notes are in [docs/nineball.md](docs/nineball.md).
+  aim and difficulty. Its version notes are in [docs/nineball.md](docs/nineball.md).
 - **Pool+** 3.0.0: both in one plugin, continuing PoolOverhead's version line. The git history of both is
   kept here.
 

@@ -6,7 +6,7 @@
 --    (vise.gameui) to Luau scripts only. So the plugin writes each shot call into a small mailbox in a page of
 --    its own memory, and this script reads it every tick (vise.memory.read is a checked read: nil when nothing
 --    is there) and shows each new call with vise.gameui.notice.
--- 2. (NineBall 1.8.0) A Pool+ page in vise-menu (F4 / Insert, Extensions): the opponent's difficulty (easier / harder;
+-- 2. (NineBall 1.8.0; off since Pool+ 3.0.0, settings are in PoolPlus.ini only) A Pool+ page in vise-menu (F4 / Insert, Extensions): the opponent's difficulty (easier / harder;
 --    vise-menu gives scripts buttons and switches, no slider), the ball marker and the shot calls on or off. A
 --    script can write no file but its own storage, so a change goes to vise.storage (scripts\.data\
 --    poolplus_hud.json); the plugin reads that file, applies the change at once, saves it in PoolPlus.ini and
@@ -160,15 +160,9 @@ end
 
 -- ---- the vise-menu page ------------------------------------------------------------------------------------
 
+-- Off since Pool+ 3.0.0: F4 is taken by other mods, so the settings live in PoolPlus.ini only. With
+-- MenuBridge nil no page is added and vise-menu's command file is never read.
 local MenuBridge: any = nil
-do
-    local ok, m = pcall(require, "menu_bridge")
-    if ok then
-        MenuBridge = m
-    else
-        once("nobridge", "VISE's scripts\\lib\\menu_bridge.luau could not be loaded (" .. tostring(m) .. "): no Pool+ page in vise-menu; PoolPlus.ini still sets everything")
-    end
-end
 
 local DEFAULT_DIFFICULTY = 35
 local bridge: any = nil

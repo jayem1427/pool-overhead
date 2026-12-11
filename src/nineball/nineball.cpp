@@ -1014,8 +1014,7 @@ bool mailboxOpen() {
         g_box->seq = g_box->seqTail = 0;
         g_box->stSeq = g_box->stSeqTail = 0;
         mailboxState();
-        logf("hud luau: mailbox at 0x%llX (version 2); scripts\\poolplus_hud.luau shows the calls as game notices (kind %s) and the "
-             "Pool+ page in vise-menu (Extensions)",
+        logf("hud luau: mailbox at 0x%llX (version 2); scripts\\poolplus_hud.luau shows the calls as game notices (kind %s)",
              static_cast<unsigned long long>(at), g_hudKind.c_str());
         return true;
     }
@@ -3128,7 +3127,7 @@ void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
     ULONGLONG now = GetTickCount64();
     hudTick(now);
-    settingsTick(now);
+    // settingsTick(now): the vise-menu page is off since Pool+ 3.0.0; PoolPlus.ini alone sets difficulty etc.
     trap::tick(now);
     if (g_phase == kIdle) {
         if (now < g_nextScan) return;
