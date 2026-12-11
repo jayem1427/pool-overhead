@@ -1,5 +1,8 @@
 # Game facts NineBall is built on (game build 1.0.2.1)
 
+> Written for NineBall (now Pool+'s 9-ball feature, `src\nineball\`); `NineBall:` log lines are `Pool+ 9-ball:`
+> lines since Pool+ 3.0, and `nineball_hud` is `scripts\poolplus_hud.luau`.
+
 Read from the game executable's code (static disassembly, nothing run or changed). They hold for the
 image with time stamp `0x6AF783D4` and size `0xB06D000` only; the plugin checks both, plus five
 pieces of code byte for byte, before it reads anything, and turns 9-ball off if any differs.
@@ -42,7 +45,7 @@ only) and, to undo a rack that did not hold, `_PLACE_POOL_BALLS(sim, false)`.
 - Cushions (measured, 1.3.0 session): the cushion events of the shot records put a ball's centre at
   |x| 0.57-0.58 on the long cushions (63 events) and |y| 1.19-1.20 on the short ones (29 events),
   logged to two decimals; a few lower values are fast balls caught a frame early, 0.62-0.63 are in
-  pocket jaws. `src\aim.hpp` uses 0.578 and 1.193 as the lines a ball's centre turns at: a 2:1 bed of
+  pocket jaws. `src\nineball\aim.hpp` uses 0.578 and 1.193 as the lines a ball's centre turns at: a 2:1 bed of
   about 1.23 x 2.46 m between the cushion noses. The ±0.683 / ±1.293 "on the table" bounds are the
   simulation's off-table test, not the cushions.
 - The simulation steps while a hit is pending or aiming is disabled, so the frame counter also runs
@@ -163,7 +166,7 @@ by an interpreter; script objects live in a garbage-collected heap; a few thread
   line does not reach the lowest ball first: `_SET_POOL_BALL_POSITION(sim, 0, start)` then
   `_HIT_POOL_CUE_BALL(sim, heading, power, 0/0, null ped)`. The next reading must show that heading and
   power, or after two misses it stops for the game. Seen working in 1.3.0 (shots 16, 18, 20, 22). 1.4.0 plays
-  it whenever the computer's line does not reach the lowest ball first (see `src\aim.hpp`).
+  it whenever the computer's line does not reach the lowest ball first (see `src\nineball\aim.hpp`).
 - 1.4.0: a 4 KB page of its own (`VirtualAlloc` at a fixed address) for the shot calls, read by
   `scripts\nineball_hud.luau`; with `trap = 1`, the debug registers of the process's threads.
 - The small line on screen: `PLAYER::_REGISTER_STANDALONE_INTERACTION` (definition `0x86466347`, the player,
@@ -235,7 +238,7 @@ One 9-ball game of 15 shots against the computer, then the game ended its simula
   played"). The cue ball had already moved 0.1-0.2 m by then (the game's hit and ours in one frame).
 - **But it gave up five times** (shots 2, 4, 8, 10, 13): its only fallback was a full hit on the ball's
   centre, and when another ball was on that line the opponent's 8-ball shot stood ("first ball on our
-  line: slot 7"). 1.4.0 replaces this with the chooser in `src\aim.hpp`; replayed on the ball positions
+  line: slot 7"). 1.4.0 replaces this with the chooser in `src\nineball\aim.hpp`; replayed on the ball positions
   logged before those five shots it picks a straight partial hit (shots 2, 4, 10) or a one-cushion kick
   off the +x cushion (shots 8, 13); for the other six of the computer's shots it picks a pot.
 - **`hud_style = bottom`** (interaction prompt in front of the camera) was not readable either.
@@ -312,7 +315,7 @@ One 9-ball game of 15 shots against the computer, then the game ended its simula
 ### Bytecode (all instruction lengths now known; `tools\opcodes.json`)
 
 - An instruction is a u16 opcode, handler = `(opcode * 0x3315) & 0xFFFF`, then operand bytes decoded as
-  `((b ^ key[i]) * 0x6D) & 0xFF`, key `85 94 A7 B6 C1 D0 E3 F2` (`src\bytecode.hpp`).
+  `((b ^ key[i]) * 0x6D) & 0xFF`, key `85 94 A7 B6 C1 D0 E3 F2` (`src\nineball\bytecode.hpp`).
 - Native call: handler 139 (opcode `0xCD1F`), 6 bytes: u32 handler RVA, u8 argument cells, u8 return
   cells. The handler gets `rcx` = { u64* args, u64* rets, i32 argc @+0x10, i32 retc @+0x14 }.
 - Function entry: handler 131, 1 byte = argument cells << 4 | local cells.
@@ -417,7 +420,7 @@ first 8 bytes are its type).
   the 8 not "settled") the win goes to the other player; `STAT_POOL_GAME_ENDED(hash, won, ?, quit)` with
   won = winner is you.
 
-### The takeover (1.6.0, `src\takeover.hpp`)
+### The takeover (1.6.0, `src\nineball\takeover.hpp`)
 
 | When | Cell | Written | Why |
 |---|---|---|---|

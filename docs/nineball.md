@@ -1,5 +1,11 @@
 # NineBall
 
+> **This is NineBall's README as of 1.8.0**, kept for its version history and the details of the rules
+> takeover, the computer opponent and research mode. Since Pool+ 3.0 NineBall is Pool+'s 9-ball feature:
+> read `NineBall.asi` / `NineBall.ini` / `scripts\nineball_hud.luau` / `NineBall:` below as `PoolPlus.asi` /
+> `PoolPlus.ini` / `scripts\poolplus_hud.luau` / `Pool+ 9-ball:`, the vise-menu page *NineBall (9-ball)* as
+> *Pool+*, and `src\` as `src\nineball\`. Installing and building: [the Pool+ README](../README.md).
+
 9-ball for the pool minigame: pick 8-ball or 9-ball before the break.
 
 It's a [VISE](https://github.com/letilav0/VISE) plugin (`.asi`), built against VISE 0.3.2 (ABI 1.1)
